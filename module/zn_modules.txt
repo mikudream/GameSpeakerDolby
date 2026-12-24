@@ -1,0 +1,1 @@
+path=/vendor/bin/hw/audiohalservice.qti zn/lib64/libfastdolby_hal_zn.so

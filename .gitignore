@@ -1,0 +1,22 @@
+# Build outputs & packaged zips
+build/
+dist/
+
+# Proprietary reference ACDB dumps
+refs/
+
+# Compiled module binaries (built by build.ps1)
+module/bin/
+module/zn/
+
+# Ad-hoc reverse-engineering scratch scripts
+tests/inspect_*.py
+tests/check_*.py
+
+# Binaries & archives
+*.zip
+*.acdb
+*.acdb.*
+*.so
+__pycache__/
+*.pyc

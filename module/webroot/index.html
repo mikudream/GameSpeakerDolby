@@ -1,0 +1,88 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no" />
+  <title>游戏外放杜比</title>
+  <link rel="stylesheet" href="style.css" />
+</head>
+<body>
+  <main class="container">
+    <header class="header">
+      <div>
+        <h1>游戏外放杜比</h1>
+        <p class="subtitle">外放 FAST 杜比直通 · 零内置调音 · 兼容第三方 DAX 模块</p>
+      </div>
+      <span id="phase-badge" class="badge badge-idle">读取中</span>
+    </header>
+
+    <section class="card control-card">
+      <div class="control-row">
+        <div>
+          <div class="label">外放 FAST 杜比同步</div>
+          <div class="desc">保留游戏 FAST 低延迟轨，实时镜像当前系统杜比参数</div>
+        </div>
+        <label class="switch">
+          <input type="checkbox" id="toggle-enabled" />
+          <span class="slider"></span>
+        </label>
+      </div>
+      <div class="btn-row">
+        <button id="btn-resync" class="btn btn-primary">立即重新同步</button>
+        <button id="btn-refresh" class="btn btn-secondary">刷新状态</button>
+      </div>
+    </section>
+
+    <section class="grid">
+      <div class="card stat">
+        <span class="stat-label">HAL Hook</span>
+        <span id="val-hal" class="stat-value">-</span>
+        <span id="sub-hal" class="stat-sub">PID -</span>
+      </div>
+      <div class="card stat">
+        <span class="stat-label">ACDB 快轨图</span>
+        <span id="val-acdb" class="stat-value">-</span>
+        <span id="sub-acdb" class="stat-sub">0x7f11 / 0x7f12</span>
+      </div>
+      <div class="card stat">
+        <span class="stat-label">当前路由</span>
+        <span id="val-route" class="stat-value">-</span>
+        <span id="sub-route" class="stat-sub">Dolby -</span>
+      </div>
+      <div class="card stat">
+        <span class="stat-label">FAST 命中次数</span>
+        <span id="val-hits" class="stat-value">0</span>
+        <span id="sub-hits" class="stat-sub">selector -</span>
+      </div>
+      <div class="card stat">
+        <span class="stat-label">DMS 参数</span>
+        <span id="val-params" class="stat-value">-</span>
+        <span id="sub-params" class="stat-sub">更新 0 项</span>
+      </div>
+      <div class="card stat">
+        <span class="stat-label">外放音量</span>
+        <span id="val-vol" class="stat-value">-</span>
+        <span id="sub-vol" class="stat-sub">Q12.4 -</span>
+      </div>
+    </section>
+
+    <section class="card hash-card">
+      <div class="hash-row">
+        <span class="stat-label">当前调音指纹 (DMS)</span>
+        <code id="val-hash">-</code>
+      </div>
+      <div class="hash-row">
+        <span class="stat-label">已下发指纹 (DSP)</span>
+        <code id="val-applied-hash">-</code>
+      </div>
+      <div id="err-box" class="err-box hidden"></div>
+    </section>
+
+    <details class="card raw-card">
+      <summary>诊断原始 JSON</summary>
+      <pre id="raw-json">{}</pre>
+    </details>
+  </main>
+  <script src="app.js"></script>
+</body>
+</html>

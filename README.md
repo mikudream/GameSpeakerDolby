@@ -1,0 +1,111 @@
+# 游戏外放杜比 (`GameSpeakerDolby`)
+
+在 DSP 侧挂入杜比并实时镜像系统或第三方 DAX3 调音，保留游戏 `FAST` / `RAW` 原生低延迟不卡顿，仅作用于外放。
+
+> 当前版本：**v1.0** ｜ 作者：**月见里幽瞳 / Gemini** ｜ 适用机型：**REDMI K90 Pro Max (`myron`)**
+
+---
+
+## 核心特性
+
+- **保留原生低延迟不卡顿**：不剥离 `AUDIO_OUTPUT_FLAG_FAST` / `RAW`，直接在高通 AudioReach DSP 拓扑侧插入 `MiDolbyFast`（`TAG 0x0C00FA53`）。
+- **同时覆盖两条游戏快轨**：
+  - `FAST | PRIMARY`（`PAL_STREAM_LOW_LATENCY`，4 键 GKV `0xA100000E` → `0x7f11` / `0x7f12`）
+  - `FAST | RAW`（`PAL_STREAM_ULTRA_LOW_LATENCY`，3 键 GKV `0xA1000011` → `0x7f11` / `0x7f12`）
+  - 覆盖普通 `AudioTrack` 以及 AAudio / Oboe / OpenSL ES 等原生低延迟游戏音频。
+- **零内置调音，动态实时镜像**：不修改 `dax-default.xml`、`audio_effects_config.xml`、`audio_module_config_primary.xml`、`MiSound.apk` 或任何系统 `.so`。
+  - **独立使用**：无第三方音效模块时，直接镜像系统自带杜比全景声的当前参数。
+  - **兼容第三方 DAX3 调音模块**：如 `k90pm_audio_plus` 等修改 `dax-default.xml` 的模块，会自动镜像其生效参数。
+- **仅作用于外放**：耳机 / 蓝牙 / USB 等非外放路由自动退避，不干预原生通路。
+- **刷入即检**：安装阶段自动完成机型、Zygisk Next API 4、AudioReach 库与 `acdb_ioctl` 符号、ACDB 补丁自检、`IDms` / `IPAL` 实时探测及模块冲突扫描（全程约 1～2 秒）。
+- **轻量 WebUI**：内置 KernelSU WebUI（单行 JSON 通信，兼容 KSU-Next），可查看 HAL Hook、命中计数、活跃流（`ll` / `ull` / `ll+ull`）、调音指纹与音量，支持开关与强制重同步。
+
+---
+
+## 适用范围与前置条件
+
+### 当前支持
+- **机型**：REDMI K90 Pro Max（`ro.product.device == myron`）
+- **系统**：基于原厂的 HyperOS（包含 `/odm/etc/acdbdata/Mi/Mi_acdb_cal.acdb`、`vendor.dolby.dms.IDms/default`、`vendor.qti.hardware.pal.IPAL/default`）
+- **环境**：KernelSU / Magisk（支持 `sepolicy.rule` 与 `odm` 挂载）+ **Zygisk Next（Native API 4，`versionCode >= 864`）**
+- **系统设置**：声音设置中需开启**杜比全景声**（关闭时模块会自动退避至 `dolby_inactive`）
+
+### 暂不支持
+- 非高通 AudioReach 平台（联发科 / 麒麟 / Exynos / 老 QDSP6）
+- 无原厂杜比 ADSP 模块（`MID 0x100108DB`）或无 `IDms` 服务的 ROM
+- 非 `myron` 机型（安装包 `customize.sh` 与 HAL Hook 均有 `myron` 硬校验，防止误刷；移植需适配声道数与 `0xAC000000` 键值）
+
+### 共存与注意事项
+- 若此前刷过旧模块 ID `speaker_fast_dolby`，请在安装 `GameSpeakerDolby` 前先在管理器中**卸载旧模块**，避免 ACDB 与守护进程冲突。
+- 若同时安装了 **HyperAudio**：请不要将外放游戏加入 HyperAudio 的「音效 / 剥离 FAST」名单或「AAudio MMAP 解锁」名单；如需降低音频线程抖动，可仅保留 HyperAudioRouter 的白名单线程实时优先级调度（`chrt`）。
+- 本模块只处理**杜比 DAX3** 链路，不接管软件层 `EffectChain` 音效（如 ViPER4Android / JamesDSP / Wavelet）。
+
+---
+
+## 工作原理
+
+| 组件 | 产物 | 职责 |
+|---|---|---|
+| `native/acdb_fast_patcher.c` | `module/bin/acdb_fast_patcher` | 安装时动态从原厂 ACDB 提取 Dolby DAP（`0x100108DB`，95 项参数）与 MFC（`0x07001015`，3 项参数），为外放 LL（4 键 `0xA100000E`）和 ULL（3 键 `0xA1000011`）各追加 `0x7f11` / `0x7f12` 快轨杜比图；保留全部原厂图与 HPCM/`MiGameDAP`，支持幂等重跑与自检。 |
+| `native/fastdolby_hal_zn.cpp` | `module/zn/lib64/libfastdolby_hal_zn.so` | Zygisk Next Native API 4 模块，仅注入 `/vendor/bin/hw/audiohalservice.qti`。通过 `/proc/self/maps` + ZN Symbol Resolver 定位 `acdb_ioctl` 并对 `libar-gsl.so` 安装 PLT Hook，将外放 LL/ULL GKV 的 `0xAB000000` 由 `1\|2` 重映射为 `0x7f11\|0x7f12`，通过属性 `vendor.audio.fastdolby.hal_state` 输出遥测状态。 |
+| `native/fastdolbyd.cpp` | `module/bin/fastdolbyd` | 独立 C++ 守护进程与 CLI（零 Java/APK 依赖）。通过 `IDms/default`（`'GSDP'`，84 项 FourCC → DSP PID 映射）读取实时杜比参数，经 `IPAL/default`（`PAL_CUSTOM_PARAM_AR_UI_EFFECT`）差量同步到活跃的 LL（`1`）/ ULL（`19`）快轨流，并同步扬声器 Q12.4 音量（`0x00010728`）。 |
+| `module/webroot/` | KernelSU WebUI | 展示运行阶段、HAL Hook 状态/PID、ACDB 状态、当前路由、FAST 命中数、DMS 参数与指纹、外放音量，支持开关切换与强制重同步。 |
+
+---
+
+## 安装与使用
+
+1. 前往 [Releases](../../releases) 下载 `GameSpeakerDolby-v1.0-ksu.zip`。
+2. 在 KernelSU / Magisk 中刷入（或通过 `adb` 安装）：
+   ```sh
+   adb push GameSpeakerDolby-v1.0-ksu.zip /sdcard/Download/
+   adb shell su -c "/data/adb/ksu/bin/ksud module install /sdcard/Download/GameSpeakerDolby-v1.0-ksu.zip"
+   ```
+3. 确认刷入日志末尾显示 `[OK] Preflight passed — reboot to activate.` 后**重启设备**。
+4. 重启后可在 KernelSU 模块列表中点击 **WebUI** 查看实时状态，或点击 **Action** 按钮快捷切换启停。
+
+### 常用诊断命令
+
+```sh
+# 只读探测 DMS / IPAL / 音量 / 杜比开关
+su -c "/data/adb/modules/GameSpeakerDolby/bin/fastdolbyd probe-dms"
+
+# 查看守护进程与同步状态（加 --oneline 输出单行 JSON）
+su -c "/data/adb/modules/GameSpeakerDolby/bin/fastdolbyd status"
+
+# 查看 HAL Hook 遥测属性
+getprop vendor.audio.fastdolby.hal_state
+
+# 校验已挂载的 ACDB 补丁状态
+su -c "/data/adb/modules/GameSpeakerDolby/bin/acdb_fast_patcher check /odm/etc/acdbdata/Mi/Mi_acdb_cal.acdb"
+```
+
+### 卸载
+
+直接在 KernelSU / Magisk 中卸载本模块并重启即可；`uninstall.sh` 会自动停止守护进程、复位属性并清理 `/data/adb/GameSpeakerDolby` 与 `/dev/.GameSpeakerDolby`，系统分区全程零永久修改。
+
+---
+
+## 从源码构建
+
+需要 Windows PowerShell 与 Android NDK r27c（可在 [build.ps1](build.ps1) 中修改 `$NdkBin` 路径）：
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File .\build.ps1
+```
+
+构建产物：`dist/GameSpeakerDolby-v1.0-ksu.zip`
+
+离线校验 ACDB 补丁结构与参数（需自行从设备提取 `refs/Mi_acdb_cal.acdb.stock`）：
+
+```powershell
+python .\tests\verify_acdb.py .\build\Mi_acdb_cal.acdb.v103
+```
+
+---
+
+## 作者与致谢
+
+- 作者：**月见里幽瞳 / Gemini**
+- 参考：感谢 Myron Audio Overhaul 在高通 AudioReach ACDB / GSL / PAL 链路上的技术启发；本项目在此基础上独立实现零自带调音的动态补丁、LL+ULL 双快轨覆盖及实时镜像守护进程。
+- 说明：仓库仅包含源代码与模块脚本，不包含任何原厂专有 `.acdb` 文件或系统镜像提取物。
