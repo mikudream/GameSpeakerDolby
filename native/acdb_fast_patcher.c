@@ -1,15 +1,17 @@
 /*
  * acdb_fast_patcher.c
  *
- * Dynamic Qualcomm AR-ACDB patcher for myron (Redmi K90 Pro Max).
- * Adds ONLY the two speaker PAL1 MiDolbyFast graphs (Instance 0x7f11 and 0x7f12)
- * containing Dolby DAP (MID 0x100108db, TAG 0x0c00fa53) and MFC (MID 0x07001015,
- * TAG 0xc0000019), reusing stock subgraph calibration for all other subgraphs
- * and stock Dolby DAP parameters extracted dynamically from the input ACDB.
+ * Capability-based Qualcomm AR-ACDB patcher for GameSpeakerDolby (v1.1).
+ * Dynamically discovers the speaker Dolby DAP (MID 0x100108db) template,
+ * its post-Dolby MFC (MID 0x07001015) channel/rate/bit-depth config,
+ * speaker LL devpp (0xAC000000 key), and available LL/ULL instances.
  *
+ * Applies the 2ch->4ch Dolby matrix override (PID 0x000108de) ONLY when
+ * post_mfc_in_ch == 4, keeping stock matrix untouched for 1ch/2ch speakers.
  * Leaves earpiece HPCM, MiGameDAP (0x7f01/0x7f02), and every stock graph untouched.
  *
  * Usage:
+ *   acdb_fast_patcher inspect <input.acdb>
  *   acdb_fast_patcher patch <input.acdb> <output.acdb>
  *   acdb_fast_patcher check <input.acdb>
  */
@@ -28,10 +30,15 @@
 #define KEY_INSTANCE      0xAB000000u
 #define KEY_VOLUME_STEP   0xAC000000u
 
-#define VAL_PAL1_STREAM   0xA100000Eu
-#define VAL_ULL_STREAM    0xA1000011u
-#define VAL_SPEAKER_DEV   0xA2000001u
-#define VAL_VOL_DEFAULT   0xAC000100u
+#define VAL_DEEP_BUFFER_STREAM 0xA1000001u
+#define VAL_COMPRESSED_STREAM  0xA100000Au
+#define VAL_PAL1_STREAM        0xA100000Eu
+#define VAL_PCM_OFFLOAD_STREAM 0xA100000Fu
+#define VAL_ULL_STREAM         0xA1000011u
+#define VAL_SPEAKER_DEV        0xA2000001u
+#define VAL_VOL_DEFAULT        0xAC000100u
+
+#define MAX_MODULE_PARAMS 256u
 
 #define FAST_INST_OFFSET  0x7F10u
 #define FAST_INST_1       (1u + FAST_INST_OFFSET) /* 0x7f11 */
@@ -152,6 +159,12 @@ static int u32_contains(const U32Vec *v, uint32_t x) {
         if (v->data[i] == x) return 1;
     }
     return 0;
+}
+
+static uint16_t rd16(const uint8_t *p, size_t off) {
+    uint16_t v;
+    memcpy(&v, p + off, 2);
+    return v;
 }
 
 static uint32_t rd32(const uint8_t *p, size_t off) {
@@ -578,27 +591,480 @@ static void apply_dolby_2to4_matrix(uint8_t *entry, size_t len) {
     wr32(entry, 0xC8, 0x00000000u);
 }
 
-/* Locate the stock 80-byte MFC 2ch->4ch config blob (PID 0x0800101f, sz=0x4c, ver=2) in POOL. */
-static int find_stock_mfc80_blob(const Buf *pool, const uint8_t **out_blob) {
-    static const uint8_t prefix[20] = {
-        0x4c, 0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00,
-        0x03, 0x00, 0x04, 0x00, 0x01, 0x00, 0x02, 0x00,
-        0x03, 0x00, 0x01, 0x00
-    };
-    for (size_t off = 0; off + 80 <= pool->len; off += 4) {
-        if (memcmp(pool->data + off, prefix, sizeof(prefix)) == 0) {
-            *out_blob = pool->data + off;
-            return 0;
+typedef struct {
+    uint32_t pid;
+    uint8_t *blob;
+    uint32_t len;
+} ParamBlob;
+
+typedef struct {
+    int found;
+    uint32_t dolby_sgid;
+    uint32_t dolby_iid;
+    uint32_t devpp_val;
+} DolbyTemplate;
+
+typedef struct {
+    int found;
+    int post_mfc_in_ch;
+    int speaker_channels;
+    uint32_t speaker_sr;
+    int speaker_bits;
+    uint32_t mfc_sgid;
+    uint32_t mfc_iid;
+    ParamBlob *params;
+    size_t n_params;
+} MfcInfo;
+
+static void free_param_blobs(ParamBlob *arr, size_t n) {
+    if (!arr) return;
+    for (size_t i = 0; i < n; i++) free(arr[i].blob);
+    free(arr);
+}
+
+static int find_mid_in_sg(const SgitEntry *sgits, size_t n_sgits, uint32_t sgid,
+                          uint32_t mid, uint32_t *out_iid) {
+    int idx = find_sgit_entry(sgits, n_sgits, sgid);
+    if (idx < 0 || sgits[idx].payload_sz < 8) return 0;
+    uint32_t nmod = rd32(sgits[idx].payload, 4);
+    if ((size_t)nmod * 8 + 8 > sgits[idx].payload_sz) return 0;
+    for (uint32_t m = 0; m < nmod; m++) {
+        if (rd32(sgits[idx].payload, 8 + m * 8) == mid) {
+            if (out_iid) *out_iid = rd32(sgits[idx].payload, 12 + m * 8);
+            return 1;
         }
+    }
+    return 0;
+}
+
+static int find_graph_mid(const Buf *pool, uint32_t graph_off,
+                          const SgitEntry *sgits, size_t n_sgits,
+                          uint32_t mid, uint32_t *out_sgid, uint32_t *out_iid) {
+    if ((size_t)graph_off + 8 > pool->len) return 0;
+    uint32_t byte_len = rd32(pool->data, graph_off);
+    uint32_t n_sg = rd32(pool->data, graph_off + 4);
+    if (byte_len < 4 || (size_t)graph_off + 4 + byte_len > pool->len) return 0;
+    if (n_sg == 0 || n_sg > 32) return 0;
+    size_t pos = (size_t)graph_off + 8;
+    for (uint32_t i = 0; i < n_sg; i++) {
+        if (pos + 8 > pool->len) return 0;
+        uint32_t sgid = rd32(pool->data, pos);
+        uint32_t nsrc = rd32(pool->data, pos + 4);
+        pos += 8 + (size_t)nsrc * 4;
+        if (pos > pool->len) return 0;
+        uint32_t iid = 0;
+        if (find_mid_in_sg(sgits, n_sgits, sgid, mid, &iid)) {
+            if (out_sgid) *out_sgid = sgid;
+            if (out_iid) *out_iid = iid;
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static int extract_module_params(const Buf *cslu, const Buf *cdlu,
+                                 const Buf *cdde, const Buf *cddo,
+                                 const Buf *pool, uint32_t sgid,
+                                 uint32_t target_iid, int pad_mfc_out_fmt,
+                                 ParamBlob **out_params, size_t *out_n) {
+    uint32_t cdlu_o = 0;
+    if (find_cslu_first_cdlu(cslu, sgid, &cdlu_o) != 0) return -1;
+    if ((size_t)cdlu_o + 20 > cdlu->len) return -1;
+    uint32_t co = rd32(cdlu->data, cdlu_o + 8);
+    uint32_t d_o = rd32(cdlu->data, cdlu_o + 12);
+    if ((size_t)co + 4 > cdde->len || (size_t)d_o + 4 > cddo->len) return -1;
+    uint32_t cnt = rd32(cdde->data, co);
+    if ((size_t)co + 4 + (size_t)cnt * 8 > cdde->len ||
+        (size_t)d_o + 4 + (size_t)cnt * 4 > cddo->len) return -1;
+
+    size_t cap = 16, n = 0;
+    ParamBlob *arr = (ParamBlob *)calloc(cap, sizeof(ParamBlob));
+    if (!arr) die_oom();
+
+    for (uint32_t i = 0; i < cnt; i++) {
+        uint32_t iid = rd32(cdde->data, co + 4 + i * 8);
+        if (iid != target_iid) continue;
+        if (n >= MAX_MODULE_PARAMS) {
+            free_param_blobs(arr, n);
+            return -1;
+        }
+        uint32_t pid = rd32(cdde->data, co + 8 + i * 8);
+        uint32_t po = rd32(cddo->data, d_o + 4 + i * 4);
+        if ((size_t)po + 4 > pool->len) {
+            free_param_blobs(arr, n);
+            return -1;
+        }
+        uint32_t sz = rd32(pool->data, po);
+        uint32_t raw_total = 4u + sz;
+        if ((size_t)po + raw_total > pool->len) {
+            free_param_blobs(arr, n);
+            return -1;
+        }
+        uint32_t out_sz = sz;
+        if (pad_mfc_out_fmt && pid == PID_MFC_OUT_FMT && (sz % 4u) != 0u) {
+            out_sz = (sz + 3u) & ~3u;
+        }
+        uint32_t out_total = 4u + out_sz;
+        uint8_t *copy = (uint8_t *)calloc(1, out_total);
+        if (!copy) die_oom();
+        memcpy(copy, pool->data + po, raw_total);
+        if (out_sz != sz) {
+            wr32(copy, 0, out_sz);
+        }
+        if (n == cap) {
+            cap *= 2;
+            ParamBlob *na = (ParamBlob *)realloc(arr, cap * sizeof(ParamBlob));
+            if (!na) die_oom();
+            arr = na;
+        }
+        arr[n].pid = pid;
+        arr[n].blob = copy;
+        arr[n].len = out_total;
+        n++;
+    }
+
+    if (n == 0) {
+        free(arr);
+        return -1;
+    }
+    *out_params = arr;
+    *out_n = n;
+    return 0;
+}
+
+static void parse_mfc_blob_info(const ParamBlob *params, size_t n_params, MfcInfo *info) {
+    info->post_mfc_in_ch = 0;
+    info->speaker_channels = 0;
+    info->speaker_sr = 0;
+    info->speaker_bits = 0;
+    int cfg_out_ch = 0;
+
+    for (size_t i = 0; i < n_params; i++) {
+        uint32_t pid = params[i].pid;
+        const uint8_t *b = params[i].blob;
+        uint32_t len = params[i].len;
+        if (pid == PID_MFC_OUT_FMT && len >= 12) {
+            uint32_t sz = rd32(b, 0);
+            if (sz >= 8) {
+                uint32_t sr = rd32(b, 4);
+                uint16_t bits = rd16(b, 8);
+                uint16_t out_ch = rd16(b, 10);
+                if (sr != 0xFFFFFFFFu && sr > 0) info->speaker_sr = sr;
+                if (bits != 0xFFFFu && bits > 0) info->speaker_bits = (int)bits;
+                if (out_ch != 0xFFFFu && out_ch >= 1 && out_ch <= 4) {
+                    info->speaker_channels = (int)out_ch;
+                }
+            }
+        } else if (pid == PID_MFC_CONFIG && len >= 12) {
+            uint32_t ver = rd32(b, 4);
+            if (ver == 2u) {
+                uint16_t out_ch_cfg = rd16(b, 8);
+                uint16_t in_ch_cfg = rd16(b, 10);
+                if (in_ch_cfg >= 1 && in_ch_cfg <= 8) info->post_mfc_in_ch = (int)in_ch_cfg;
+                if (out_ch_cfg >= 1 && out_ch_cfg <= 4) cfg_out_ch = (int)out_ch_cfg;
+            }
+        }
+    }
+    if (info->speaker_channels == 0 && cfg_out_ch > 0) {
+        info->speaker_channels = cfg_out_ch;
+    }
+}
+
+static int mfc_has_concrete_fmt(const ParamBlob *params, size_t n_params) {
+    for (size_t i = 0; i < n_params; i++) {
+        if (params[i].pid == PID_MFC_OUT_FMT && params[i].len >= 12) {
+            uint16_t out_ch = rd16(params[i].blob, 10);
+            if (out_ch >= 1 && out_ch <= 4) return 1;
+        }
+    }
+    return 0;
+}
+
+static int try_load_mfc_candidate(const Buf *cslu, const Buf *cdlu,
+                                  const Buf *cdde, const Buf *cddo,
+                                  const Buf *pool, uint32_t sgid, uint32_t iid,
+                                  int require_concrete, MfcInfo *out) {
+    ParamBlob *params = NULL;
+    size_t n = 0;
+    if (extract_module_params(cslu, cdlu, cdde, cddo, pool, sgid, iid, 1, &params, &n) != 0) {
+        return 0;
+    }
+    if (require_concrete && !mfc_has_concrete_fmt(params, n)) {
+        free_param_blobs(params, n);
+        return 0;
+    }
+    MfcInfo tmp;
+    memset(&tmp, 0, sizeof(tmp));
+    parse_mfc_blob_info(params, n, &tmp);
+    if (tmp.speaker_channels < 1 || tmp.speaker_channels > 4) {
+        free_param_blobs(params, n);
+        return 0;
+    }
+    tmp.found = 1;
+    tmp.mfc_sgid = sgid;
+    tmp.mfc_iid = iid;
+    tmp.params = params;
+    tmp.n_params = n;
+    if (tmp.speaker_sr == 0) tmp.speaker_sr = 48000u;
+    if (tmp.speaker_bits == 0) tmp.speaker_bits = 32;
+    *out = tmp;
+    return 1;
+}
+
+static int find_sgid_by_mid_iid(const SgitEntry *sgits, size_t n_sgits,
+                                uint32_t mid, uint32_t target_iid,
+                                uint32_t *out_sgid) {
+    for (size_t i = 0; i < n_sgits; i++) {
+        if (sgits[i].payload_sz < 8) continue;
+        uint32_t nmod = rd32(sgits[i].payload, 4);
+        if ((size_t)nmod * 8 + 8 > sgits[i].payload_sz) continue;
+        for (uint32_t m = 0; m < nmod; m++) {
+            if (rd32(sgits[i].payload, 8 + m * 8) == mid &&
+                rd32(sgits[i].payload, 12 + m * 8) == target_iid) {
+                *out_sgid = sgits[i].sgid;
+                return 1;
+            }
+        }
+    }
+    return 0;
+}
+
+/* Discover the stock speaker Dolby DAP (MID 0x100108db) template from 4-key
+ * speaker (0xA2000001) graphs, preferring DEEP_BUFFER -> PCM_OFFLOAD -> COMPRESSED. */
+static int discover_speaker_dolby_template(const Buf *gkvt, const Buf *gkvl,
+                                           const Buf *cslu, const Buf *cdlu,
+                                           const Buf *cdde, const Buf *cddo,
+                                           const Buf *pool,
+                                           const SgitEntry *sgits, size_t n_sgits,
+                                           DolbyTemplate *out) {
+    memset(out, 0, sizeof(*out));
+    size_t ptr_off = 0;
+    uint32_t gkvl_off = 0;
+    if (find_gkvt_4key_ptr(gkvt, &ptr_off, &gkvl_off) == 0 &&
+        (size_t)gkvl_off + 8 <= gkvl->len) {
+        uint32_t nkeys = rd32(gkvl->data, gkvl_off);
+        uint32_t nrec = rd32(gkvl->data, gkvl_off + 4);
+        if (nkeys == 4 && (size_t)gkvl_off + 8 + (size_t)nrec * 24 <= gkvl->len) {
+            const uint32_t prefs[4] = {
+                VAL_DEEP_BUFFER_STREAM,
+                VAL_PCM_OFFLOAD_STREAM,
+                VAL_COMPRESSED_STREAM,
+                0u
+            };
+            for (int p = 0; p < 4; p++) {
+                for (uint32_t i = 0; i < nrec; i++) {
+                    size_t o = (size_t)gkvl_off + 8 + (size_t)i * 24;
+                    uint32_t stream = rd32(gkvl->data, o);
+                    uint32_t dev = rd32(gkvl->data, o + 4);
+                    uint32_t vol = rd32(gkvl->data, o + 12);
+                    uint32_t goff = rd32(gkvl->data, o + 16);
+                    if (dev != VAL_SPEAKER_DEV) continue;
+                    if (prefs[p] != 0u && stream != prefs[p]) continue;
+                    uint32_t sgid = 0, iid = 0;
+                    if (find_graph_mid(pool, goff, sgits, n_sgits, MID_DOLBY_DAP, &sgid, &iid)) {
+                        ParamBlob *tmp = NULL;
+                        size_t tn = 0;
+                        if (extract_module_params(cslu, cdlu, cdde, cddo, pool,
+                                                  sgid, iid, 0, &tmp, &tn) == 0) {
+                            free_param_blobs(tmp, tn);
+                            out->found = 1;
+                            out->dolby_sgid = sgid;
+                            out->dolby_iid = iid;
+                            out->devpp_val = vol;
+                            return 0;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /* Fallback: scan all SGIT entries for MID_DOLBY_DAP with valid calibration. */
+    uint32_t fb_sgid = 0, fb_iid = 0;
+    for (size_t i = 0; i < n_sgits; i++) {
+        if (sgits[i].payload_sz < 8) continue;
+        uint32_t nmod = rd32(sgits[i].payload, 4);
+        if ((size_t)nmod * 8 + 8 > sgits[i].payload_sz) continue;
+        for (uint32_t m = 0; m < nmod; m++) {
+            if (rd32(sgits[i].payload, 8 + m * 8) != MID_DOLBY_DAP) continue;
+            uint32_t cid = sgits[i].sgid;
+            uint32_t ciid = rd32(sgits[i].payload, 12 + m * 8);
+            ParamBlob *tmp = NULL;
+            size_t tn = 0;
+            if (extract_module_params(cslu, cdlu, cdde, cddo, pool,
+                                      cid, ciid, 0, &tmp, &tn) != 0) {
+                continue;
+            }
+            int is_pref = 0;
+            for (size_t k = 0; k < tn; k++) {
+                if (tmp[k].pid == 0x000108F3u && tmp[k].len >= 8 &&
+                    rd32(tmp[k].blob, 4) == 0xC8u) {
+                    is_pref = 1;
+                    break;
+                }
+            }
+            free_param_blobs(tmp, tn);
+            if (!fb_sgid) {
+                fb_sgid = cid;
+                fb_iid = ciid;
+            }
+            if (is_pref) {
+                out->found = 1;
+                out->dolby_sgid = cid;
+                out->dolby_iid = ciid;
+                out->devpp_val = 0;
+                return 0;
+            }
+        }
+    }
+    if (fb_sgid) {
+        out->found = 1;
+        out->dolby_sgid = fb_sgid;
+        out->dolby_iid = fb_iid;
+        out->devpp_val = 0;
+        return 0;
     }
     return -1;
 }
 
+/* 3-tier post-Dolby MFC discovery:
+ *   Tier 1: POOL connection (tmpl_dolby_iid, 1) -> (cand_iid, 2) where cand_iid is MID_MFC
+ *   Tier 2: concrete 1..4ch 0x08001024 MID_MFC inside tmpl_dolby_sgid
+ *   Tier 3: stock LL pp_sg MID_MFC (if stock_ll_pp_sg != 0)
+ */
+static int discover_post_dolby_mfc(const Buf *cslu, const Buf *cdlu,
+                                   const Buf *cdde, const Buf *cddo,
+                                   const Buf *pool,
+                                   const SgitEntry *sgits, size_t n_sgits,
+                                   const DolbyTemplate *dt,
+                                   uint32_t stock_ll_pp_sg,
+                                   MfcInfo *out) {
+    memset(out, 0, sizeof(*out));
+
+    /* Tier 1a: exact connection inside POOL to a MID_MFC inside dt->dolby_sgid */
+    int d_idx = find_sgit_entry(sgits, n_sgits, dt->dolby_sgid);
+    for (size_t off = 0; off + 16 <= pool->len; off += 4) {
+        if (rd32(pool->data, off) == dt->dolby_iid &&
+            rd32(pool->data, off + 4) == 1u &&
+            rd32(pool->data, off + 12) == 2u) {
+            uint32_t cand_iid = rd32(pool->data, off + 8);
+            uint32_t cand_sgid = 0;
+            if (d_idx >= 0 && find_sgid_by_mid_iid(&sgits[d_idx], 1, MID_MFC, cand_iid, &cand_sgid)) {
+                if (try_load_mfc_candidate(cslu, cdlu, cdde, cddo, pool,
+                                           cand_sgid, cand_iid, 0, out)) {
+                    return 0;
+                }
+            }
+        }
+    }
+    /* Tier 1b: exact connection inside POOL to any MID_MFC in SGIT */
+    for (size_t off = 0; off + 16 <= pool->len; off += 4) {
+        if (rd32(pool->data, off) == dt->dolby_iid &&
+            rd32(pool->data, off + 4) == 1u &&
+            rd32(pool->data, off + 12) == 2u) {
+            uint32_t cand_iid = rd32(pool->data, off + 8);
+            uint32_t cand_sgid = 0;
+            if (find_sgid_by_mid_iid(sgits, n_sgits, MID_MFC, cand_iid, &cand_sgid)) {
+                if (try_load_mfc_candidate(cslu, cdlu, cdde, cddo, pool,
+                                           cand_sgid, cand_iid, 0, out)) {
+                    return 0;
+                }
+            }
+        }
+    }
+
+    /* Tier 2: concrete 1..4ch 0x08001024 MID_MFC inside tmpl_dolby_sgid */
+    if (d_idx >= 0 && sgits[d_idx].payload_sz >= 8) {
+        uint32_t nmod = rd32(sgits[d_idx].payload, 4);
+        if ((size_t)nmod * 8 + 8 <= sgits[d_idx].payload_sz) {
+            for (uint32_t m = 0; m < nmod; m++) {
+                if (rd32(sgits[d_idx].payload, 8 + m * 8) == MID_MFC) {
+                    uint32_t cand_iid = rd32(sgits[d_idx].payload, 12 + m * 8);
+                    if (try_load_mfc_candidate(cslu, cdlu, cdde, cddo, pool,
+                                               dt->dolby_sgid, cand_iid, 1, out)) {
+                        return 0;
+                    }
+                }
+            }
+        }
+    }
+
+    /* Tier 3: stock LL pp_sg MID_MFC */
+    if (stock_ll_pp_sg != 0) {
+        int p_idx = find_sgit_entry(sgits, n_sgits, stock_ll_pp_sg);
+        if (p_idx >= 0 && sgits[p_idx].payload_sz >= 8) {
+            uint32_t nmod = rd32(sgits[p_idx].payload, 4);
+            if ((size_t)nmod * 8 + 8 <= sgits[p_idx].payload_sz) {
+                for (uint32_t m = 0; m < nmod; m++) {
+                    if (rd32(sgits[p_idx].payload, 8 + m * 8) == MID_MFC) {
+                        uint32_t cand_iid = rd32(sgits[p_idx].payload, 12 + m * 8);
+                        if (try_load_mfc_candidate(cslu, cdlu, cdde, cddo, pool,
+                                                   stock_ll_pp_sg, cand_iid, 1, out)) {
+                            return 0;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    return -1;
+}
+
+static uint32_t detect_ll_devpp(const Buf *gkvt, const Buf *gkvl, uint32_t tmpl_devpp_val) {
+    size_t ptr_off = 0;
+    uint32_t gkvl_off = 0;
+    if (find_gkvt_4key_ptr(gkvt, &ptr_off, &gkvl_off) != 0) return 0;
+    if ((size_t)gkvl_off + 8 > gkvl->len) return 0;
+    uint32_t nkeys = rd32(gkvl->data, gkvl_off);
+    uint32_t nrec = rd32(gkvl->data, gkvl_off + 4);
+    if (nkeys != 4 || (size_t)gkvl_off + 8 + (size_t)nrec * 24 > gkvl->len) return 0;
+
+    const uint32_t cands[4] = {tmpl_devpp_val, 0xAC000100u, 0xAC000001u, 0xAC000002u};
+    for (int c = 0; c < 4; c++) {
+        if (cands[c] == 0) continue;
+        for (uint32_t i = 0; i < nrec; i++) {
+            size_t o = (size_t)gkvl_off + 8 + (size_t)i * 24;
+            if (rd32(gkvl->data, o) == VAL_PAL1_STREAM &&
+                rd32(gkvl->data, o + 4) == VAL_SPEAKER_DEV &&
+                rd32(gkvl->data, o + 8) == 1u &&
+                rd32(gkvl->data, o + 12) == cands[c]) {
+                return cands[c];
+            }
+        }
+    }
+    for (uint32_t i = 0; i < nrec; i++) {
+        size_t o = (size_t)gkvl_off + 8 + (size_t)i * 24;
+        if (rd32(gkvl->data, o) == VAL_PAL1_STREAM &&
+            rd32(gkvl->data, o + 4) == VAL_SPEAKER_DEV &&
+            rd32(gkvl->data, o + 8) == 1u) {
+            return rd32(gkvl->data, o + 12);
+        }
+    }
+    return 0;
+}
+
+static int popcount_u32(int m) {
+    int c = 0;
+    while (m) {
+        c += (m & 1);
+        m >>= 1;
+    }
+    return c;
+}
+
 /* Parse stock speaker 4-key graph entry list and check patch state. */
 static int check_and_load_4key(Acdb *a, SgitEntry *sgits, size_t n_sgits,
+                               uint32_t ll_devpp,
                                size_t *out_gkvt_ptr_off, Gkvl4Entry **out_entries,
-                               size_t *out_n, int *out_fast_mask,
+                               size_t *out_n, int *out_stock_mask, int *out_fast_mask,
                                Gkvl4Entry *out_stock1, Gkvl4Entry *out_stock2) {
+    *out_entries = NULL;
+    *out_n = 0;
+    *out_stock_mask = 0;
+    *out_fast_mask = 0;
+    if (ll_devpp == 0) return -1;
+
     Chunk *gkvt = acdb_find(a, "GKVT");
     Chunk *gkvl = acdb_find(a, "GKVL");
     Chunk *pool = acdb_find(a, "POOL");
@@ -622,7 +1088,7 @@ static int check_and_load_4key(Acdb *a, SgitEntry *sgits, size_t n_sgits,
 
     Gkvl4Entry *arr = (Gkvl4Entry *)calloc(nrec + 2, sizeof(Gkvl4Entry));
     if (!arr) die_oom();
-    int found_s1 = 0, found_s2 = 0, fast_mask = 0;
+    int stock_mask = 0, fast_mask = 0;
     for (uint32_t i = 0; i < nrec; i++) {
         size_t o = (size_t)gkvl_off + 8 + (size_t)i * 24;
         arr[i].keys[0] = rd32(gkvl->body.data, o);
@@ -633,13 +1099,13 @@ static int check_and_load_4key(Acdb *a, SgitEntry *sgits, size_t n_sgits,
         arr[i].cal_off = rd32(gkvl->body.data, o + 20);
         if (arr[i].keys[0] == VAL_PAL1_STREAM &&
             arr[i].keys[1] == VAL_SPEAKER_DEV &&
-            arr[i].keys[3] == VAL_VOL_DEFAULT) {
+            arr[i].keys[3] == ll_devpp) {
             if (arr[i].keys[2] == 1u) {
                 *out_stock1 = arr[i];
-                found_s1 = 1;
+                stock_mask |= 1;
             } else if (arr[i].keys[2] == 2u) {
                 *out_stock2 = arr[i];
-                found_s2 = 1;
+                stock_mask |= 2;
             } else if (arr[i].keys[2] == FAST_INST_1) {
                 if (graph_has_mid(&pool->body, arr[i].graph_off, sgits, n_sgits, MID_DOLBY_DAP)) {
                     fast_mask |= 1;
@@ -651,23 +1117,30 @@ static int check_and_load_4key(Acdb *a, SgitEntry *sgits, size_t n_sgits,
             }
         }
     }
-    if (!found_s1 || !found_s2) {
-        fprintf(stderr, "acdb_fast_patcher: missing stock PAL1 speaker graph (s1=%d s2=%d)\n",
-                found_s1, found_s2);
+    if ((stock_mask & 1) == 0) {
+        fprintf(stderr, "acdb_fast_patcher: missing stock PAL1 speaker graph inst=1 (devpp=0x%x)\n",
+                ll_devpp);
         free(arr);
         return -1;
     }
     *out_entries = arr;
     *out_n = nrec;
+    *out_stock_mask = stock_mask;
     *out_fast_mask = fast_mask;
     return 0;
 }
 
-/* Parse stock speaker 3-key ULL graph entry list and check patch state. */
+/* Parse stock speaker 3-key ULL graph entry list and check patch state.
+ * Missing 3-key ULL group is NOT fatal (stock_mask=0, fast_mask=0). */
 static int check_and_load_3key(Acdb *a, SgitEntry *sgits, size_t n_sgits,
                                size_t *out_gkvt_ptr_off, Gkvl3Entry **out_entries,
-                               size_t *out_n, int *out_fast_mask,
+                               size_t *out_n, int *out_stock_mask, int *out_fast_mask,
                                Gkvl3Entry *out_stock1, Gkvl3Entry *out_stock2) {
+    *out_entries = NULL;
+    *out_n = 0;
+    *out_stock_mask = 0;
+    *out_fast_mask = 0;
+
     Chunk *gkvt = acdb_find(a, "GKVT");
     Chunk *gkvl = acdb_find(a, "GKVL");
     Chunk *pool = acdb_find(a, "POOL");
@@ -675,23 +1148,20 @@ static int check_and_load_3key(Acdb *a, SgitEntry *sgits, size_t n_sgits,
 
     uint32_t gkvl_off = 0;
     if (find_gkvt_3key_ptr(&gkvt->body, &gkvl->body, out_gkvt_ptr_off, &gkvl_off) != 0) {
-        fprintf(stderr, "acdb_fast_patcher: cannot find 3-key speaker GKVT group\n");
-        return -1;
+        return 0;
     }
     if ((size_t)gkvl_off + 8 > gkvl->body.len) {
-        fprintf(stderr, "acdb_fast_patcher: invalid 3-key GKVL offset 0x%x\n", gkvl_off);
-        return -1;
+        return 0;
     }
     uint32_t nkeys = rd32(gkvl->body.data, gkvl_off);
     uint32_t nrec = rd32(gkvl->body.data, gkvl_off + 4);
     if (nkeys != 3 || (size_t)gkvl_off + 8 + (size_t)nrec * 20 > gkvl->body.len) {
-        fprintf(stderr, "acdb_fast_patcher: malformed GKVL 3-key group\n");
-        return -1;
+        return 0;
     }
 
     Gkvl3Entry *arr = (Gkvl3Entry *)calloc(nrec + 2, sizeof(Gkvl3Entry));
     if (!arr) die_oom();
-    int found_s1 = 0, found_s2 = 0, fast_mask = 0;
+    int stock_mask = 0, fast_mask = 0;
     for (uint32_t i = 0; i < nrec; i++) {
         size_t o = (size_t)gkvl_off + 8 + (size_t)i * 20;
         arr[i].keys[0] = rd32(gkvl->body.data, o);
@@ -703,10 +1173,10 @@ static int check_and_load_3key(Acdb *a, SgitEntry *sgits, size_t n_sgits,
             arr[i].keys[1] == VAL_SPEAKER_DEV) {
             if (arr[i].keys[2] == 1u) {
                 *out_stock1 = arr[i];
-                found_s1 = 1;
+                stock_mask |= 1;
             } else if (arr[i].keys[2] == 2u) {
                 *out_stock2 = arr[i];
-                found_s2 = 1;
+                stock_mask |= 2;
             } else if (arr[i].keys[2] == FAST_INST_1) {
                 if (graph_has_mid(&pool->body, arr[i].graph_off, sgits, n_sgits, MID_DOLBY_DAP)) {
                     fast_mask |= 1;
@@ -718,14 +1188,13 @@ static int check_and_load_3key(Acdb *a, SgitEntry *sgits, size_t n_sgits,
             }
         }
     }
-    if (!found_s1 || !found_s2) {
-        fprintf(stderr, "acdb_fast_patcher: missing stock ULL speaker graph (s1=%d s2=%d)\n",
-                found_s1, found_s2);
+    if (stock_mask == 0) {
         free(arr);
-        return -1;
+        return 0;
     }
     *out_entries = arr;
     *out_n = nrec;
+    *out_stock_mask = stock_mask;
     *out_fast_mask = fast_mask;
     return 0;
 }
@@ -855,15 +1324,192 @@ static uint32_t append_tmde_tag(Buf *tmde, uint32_t mid, uint32_t iid) {
     return off;
 }
 
-static int patch_acdb(Acdb *a, int *already_patched) {
+typedef struct {
+    SgitEntry *sgits;
+    size_t n_sgits;
+    DolbyTemplate dt;
+    size_t dolby_params;
+    MfcInfo mfc;
+    uint32_t ll_devpp;
+    int ll_loaded;
+    size_t gkvt_ptr_off, n_gkvl;
+    Gkvl4Entry *gkvl_arr;
+    Gkvl4Entry stock[2];
+    int ll_stock_mask, ll_fast_mask;
+    size_t gkvt3_ptr_off, n_gkvl3;
+    Gkvl3Entry *gkvl3_arr;
+    Gkvl3Entry stock_ull[2];
+    int ull_stock_mask, ull_fast_mask;
+    uint32_t ll_pp_sg;
+    char err[192];
+} Analysis;
+
+static void free_analysis(Analysis *an) {
+    free_sgit(an->sgits, an->n_sgits);
+    free(an->gkvl_arr);
+    free(an->gkvl3_arr);
+    free_param_blobs(an->mfc.params, an->mfc.n_params);
+    memset(an, 0, sizeof(*an));
+}
+
+/* Discover all speaker capabilities from the ACDB. Returns 0 only when every
+ * capability needed for patching was found; partial info is kept for inspect. */
+static int analyze_acdb(Acdb *a, Analysis *an) {
+    memset(an, 0, sizeof(*an));
     const char *req[] = {"GKVT", "GKVL", "CSLU", "CDLU", "CDDE", "CDDO",
                          "SCLU", "SCDO", "TMLU", "TMDE", "SGIT", "POOL"};
     for (size_t i = 0; i < sizeof(req) / sizeof(req[0]); i++) {
         if (!acdb_find(a, req[i])) {
-            fprintf(stderr, "acdb_fast_patcher: missing required chunk %s\n", req[i]);
+            snprintf(an->err, sizeof(an->err), "missing_chunk_%s", req[i]);
             return -1;
         }
     }
+    Chunk *gkvt = acdb_find(a, "GKVT");
+    Chunk *gkvl = acdb_find(a, "GKVL");
+    Chunk *cslu = acdb_find(a, "CSLU");
+    Chunk *cdlu = acdb_find(a, "CDLU");
+    Chunk *cdde = acdb_find(a, "CDDE");
+    Chunk *cddo = acdb_find(a, "CDDO");
+    Chunk *sgit = acdb_find(a, "SGIT");
+    Chunk *pool = acdb_find(a, "POOL");
+
+    if (parse_sgit(&sgit->body, &an->sgits, &an->n_sgits) != 0) {
+        snprintf(an->err, sizeof(an->err), "malformed_sgit");
+        return -1;
+    }
+
+    if (discover_speaker_dolby_template(&gkvt->body, &gkvl->body, &cslu->body, &cdlu->body,
+                                        &cdde->body, &cddo->body, &pool->body,
+                                        an->sgits, an->n_sgits, &an->dt) != 0) {
+        snprintf(an->err, sizeof(an->err), "no_speaker_dolby_dap");
+        return -1;
+    }
+    {
+        ParamBlob *tmp = NULL;
+        size_t tn = 0;
+        if (extract_module_params(&cslu->body, &cdlu->body, &cdde->body, &cddo->body,
+                                  &pool->body, an->dt.dolby_sgid, an->dt.dolby_iid, 0,
+                                  &tmp, &tn) == 0) {
+            an->dolby_params = tn;
+            free_param_blobs(tmp, tn);
+        }
+    }
+
+    an->ll_devpp = detect_ll_devpp(&gkvt->body, &gkvl->body, an->dt.devpp_val);
+    if (an->ll_devpp == 0) {
+        snprintf(an->err, sizeof(an->err), "no_speaker_ll_graph");
+        return -1;
+    }
+
+    if (check_and_load_4key(a, an->sgits, an->n_sgits, an->ll_devpp, &an->gkvt_ptr_off,
+                            &an->gkvl_arr, &an->n_gkvl, &an->ll_stock_mask, &an->ll_fast_mask,
+                            &an->stock[0], &an->stock[1]) != 0) {
+        snprintf(an->err, sizeof(an->err), "bad_speaker_ll_group");
+        return -1;
+    }
+    an->ll_loaded = 1;
+    check_and_load_3key(a, an->sgits, an->n_sgits, &an->gkvt3_ptr_off, &an->gkvl3_arr,
+                        &an->n_gkvl3, &an->ull_stock_mask, &an->ull_fast_mask,
+                        &an->stock_ull[0], &an->stock_ull[1]);
+
+    {
+        uint32_t s = 0, h = 0, p = 0, d = 0;
+        if (parse_stock_chain(&pool->body, an->stock[0].graph_off, &s, &h, &p, &d) == 0) {
+            an->ll_pp_sg = p;
+        }
+    }
+
+    if (discover_post_dolby_mfc(&cslu->body, &cdlu->body, &cdde->body, &cddo->body,
+                                &pool->body, an->sgits, an->n_sgits, &an->dt,
+                                an->ll_pp_sg, &an->mfc) != 0) {
+        snprintf(an->err, sizeof(an->err), "no_speaker_mfc");
+        return -1;
+    }
+    return 0;
+}
+
+static int mfc_pid_rank(uint32_t pid) {
+    if (pid == PID_MFC_CONFIG) return 0;
+    if (pid == PID_MFC_OUT_FMT) return 1;
+    if (pid == PID_MFC_ENABLE) return 2;
+    return 3;
+}
+
+/* Stable insertion sort into canonical MFC order: CONFIG, OUT_FMT, ENABLE, others. */
+static void sort_mfc_params(ParamBlob *p, size_t n) {
+    for (size_t i = 1; i < n; i++) {
+        ParamBlob cur = p[i];
+        size_t j = i;
+        while (j > 0 && mfc_pid_rank(p[j - 1].pid) > mfc_pid_rank(cur.pid)) {
+            p[j] = p[j - 1];
+            j--;
+        }
+        p[j] = cur;
+    }
+}
+
+/* Emit a module calibration set into POOL/CDDE/CDDO/CDLU/CSLU. */
+static void emit_module_cal(Buf *pool, Buf *cdde, Buf *cddo, Buf *cdlu, Buf *cslu,
+                            uint32_t *cslu_cnt, uint32_t sgid, uint32_t iid,
+                            const ParamBlob *params, size_t n) {
+    uint32_t pool_off = (uint32_t)pool->len;
+    uint32_t cdde_off = (uint32_t)cdde->len;
+    uint32_t cddo_off = (uint32_t)cddo->len;
+    buf_append_u32(cdde, (uint32_t)n);
+    buf_append_u32(cddo, (uint32_t)n);
+    for (size_t k = 0; k < n; k++) {
+        uint32_t po = (uint32_t)pool->len;
+        buf_append(pool, params[k].blob, params[k].len);
+        buf_append_u32(cdde, iid);
+        buf_append_u32(cdde, params[k].pid);
+        buf_append_u32(cddo, po);
+    }
+    uint32_t cdlu_off = (uint32_t)cdlu->len;
+    buf_append_u32(cdlu, 0u);
+    buf_append_u32(cdlu, 1u);
+    buf_append_u32(cdlu, cdde_off);
+    buf_append_u32(cdlu, cddo_off);
+    buf_append_u32(cdlu, pool_off);
+
+    buf_append_u32(cslu, sgid);
+    buf_append_u32(cslu, 1u);
+    buf_append_u32(cslu, 0u);
+    buf_append_u32(cslu, cdlu_off);
+    (*cslu_cnt)++;
+}
+
+static void add_sgit_single(SgitEntry *sgits, size_t *n_sgits, uint32_t sgid,
+                            uint32_t mid, uint32_t iid) {
+    uint32_t pl[4] = {2u, 1u, mid, iid};
+    sgits[*n_sgits].sgid = sgid;
+    sgits[*n_sgits].unk = 1u;
+    sgits[*n_sgits].payload_sz = 16u;
+    sgits[*n_sgits].payload = (uint8_t *)malloc(16u);
+    if (!sgits[*n_sgits].payload) die_oom();
+    memcpy(sgits[*n_sgits].payload, pl, 16u);
+    (*n_sgits)++;
+}
+
+static int patch_acdb(Acdb *a, int *already_patched) {
+    Analysis an;
+    if (analyze_acdb(a, &an) != 0) {
+        fprintf(stderr, "acdb_fast_patcher: capability check failed: %s\n", an.err);
+        free_analysis(&an);
+        return -1;
+    }
+
+    if (an.ll_fast_mask == an.ll_stock_mask && an.ull_fast_mask == an.ull_stock_mask) {
+        *already_patched = 1;
+        free_analysis(&an);
+        return 0;
+    }
+    if (an.ll_fast_mask != 0 || an.ull_fast_mask != 0) {
+        fprintf(stderr, "acdb_fast_patcher: input is partially patched (ll=%d/%d ull=%d/%d); refusing\n",
+                an.ll_fast_mask, an.ll_stock_mask, an.ull_fast_mask, an.ull_stock_mask);
+        free_analysis(&an);
+        return -1;
+    }
+    *already_patched = 0;
 
     Chunk *gkvt = acdb_find(a, "GKVT");
     Chunk *gkvl = acdb_find(a, "GKVL");
@@ -878,178 +1524,29 @@ static int patch_acdb(Acdb *a, int *already_patched) {
     Chunk *sgit = acdb_find(a, "SGIT");
     Chunk *pool = acdb_find(a, "POOL");
 
-    SgitEntry *sgits = NULL;
-    size_t n_sgits = 0;
-    if (parse_sgit(&sgit->body, &sgits, &n_sgits) != 0) {
-        fprintf(stderr, "acdb_fast_patcher: malformed SGIT chunk\n");
+    /* Dolby DAP params: copy stock template, disable by default, and apply the
+     * 2ch->4ch matrix ONLY when the post-Dolby MFC consumes 4 channels. */
+    ParamBlob *dolby = NULL;
+    size_t n_dolby = 0;
+    if (extract_module_params(&cslu->body, &cdlu->body, &cdde->body, &cddo->body, &pool->body,
+                              an.dt.dolby_sgid, an.dt.dolby_iid, 0, &dolby, &n_dolby) != 0) {
+        fprintf(stderr, "acdb_fast_patcher: cannot extract Dolby template params\n");
+        free_analysis(&an);
         return -1;
     }
-
-    size_t gkvt_ptr_off = 0, n_gkvl = 0;
-    Gkvl4Entry *gkvl_arr = NULL;
-    Gkvl4Entry stock[2] = {0};
-    int fast_mask_ll = 0;
-    if (check_and_load_4key(a, sgits, n_sgits, &gkvt_ptr_off, &gkvl_arr, &n_gkvl,
-                            &fast_mask_ll, &stock[0], &stock[1]) != 0) {
-        free_sgit(sgits, n_sgits);
-        return -1;
-    }
-
-    size_t gkvt3_ptr_off = 0, n_gkvl3 = 0;
-    Gkvl3Entry *gkvl3_arr = NULL;
-    Gkvl3Entry stock_ull[2] = {0};
-    int fast_mask_ull = 0;
-    if (check_and_load_3key(a, sgits, n_sgits, &gkvt3_ptr_off, &gkvl3_arr, &n_gkvl3,
-                            &fast_mask_ull, &stock_ull[0], &stock_ull[1]) != 0) {
-        free(gkvl_arr);
-        free_sgit(sgits, n_sgits);
-        return -1;
-    }
-
-    if (fast_mask_ll == 3 && fast_mask_ull == 3) {
-        *already_patched = 1;
-        free(gkvl3_arr);
-        free(gkvl_arr);
-        free_sgit(sgits, n_sgits);
-        return 0;
-    }
-    if ((fast_mask_ll != 0 && fast_mask_ll != 3) ||
-        (fast_mask_ull != 0 && fast_mask_ull != 3)) {
-        fprintf(stderr, "acdb_fast_patcher: input is partially patched (ll=%d/3 ull=%d/3); refusing\n",
-                fast_mask_ll, fast_mask_ull);
-        free(gkvl3_arr);
-        free(gkvl_arr);
-        free_sgit(sgits, n_sgits);
-        return -1;
-    }
-    *already_patched = 0;
-
-    /* Find stock Dolby DAP (MID 0x100108db) 95-param calibration template.
-     * Prefer the instance whose PID 0x000108f3 equals 0xC8 (matching speaker fast
-     * config), falling back to the first 95-param instance found. */
-    uint32_t tmpl_dolby_sgid = 0, tmpl_dolby_iid = 0;
-    uint32_t fallback_sgid = 0, fallback_iid = 0;
-    for (size_t i = 0; i < n_sgits; i++) {
-        if (sgits[i].payload_sz < 8) continue;
-        uint32_t nmod = rd32(sgits[i].payload, 4);
-        if ((size_t)nmod * 8 + 8 > sgits[i].payload_sz) continue;
-        for (uint32_t m = 0; m < nmod; m++) {
-            if (rd32(sgits[i].payload, 8 + m * 8) == MID_DOLBY_DAP) {
-                uint32_t cid = sgits[i].sgid;
-                uint32_t ciid = rd32(sgits[i].payload, 12 + m * 8);
-                uint32_t cdlu_o = 0;
-                if (find_cslu_first_cdlu(&cslu->body, cid, &cdlu_o) == 0 &&
-                    (size_t)cdlu_o + 20 <= cdlu->body.len) {
-                    uint32_t co = rd32(cdlu->body.data, cdlu_o + 8);
-                    uint32_t d_o = rd32(cdlu->body.data, cdlu_o + 12);
-                    if ((size_t)co + 4 <= cdde->body.len && (size_t)d_o + 4 <= cddo->body.len) {
-                        uint32_t cnt = rd32(cdde->body.data, co);
-                        size_t matched = 0;
-                        int is_preferred = 0;
-                        for (uint32_t p = 0; p < cnt; p++) {
-                            if (rd32(cdde->body.data, co + 4 + p * 8) != ciid) continue;
-                            matched++;
-                            uint32_t pid = rd32(cdde->body.data, co + 8 + p * 8);
-                            if (pid == 0x000108F3u) {
-                                uint32_t po = rd32(cddo->body.data, d_o + 4 + p * 4);
-                                if ((size_t)po + 8 <= pool->body.len && rd32(pool->body.data, po + 4) == 0xC8u) {
-                                    is_preferred = 1;
-                                }
-                            }
-                        }
-                        if (matched == 95) {
-                            if (!fallback_sgid) {
-                                fallback_sgid = cid;
-                                fallback_iid = ciid;
-                            }
-                            if (is_preferred) {
-                                tmpl_dolby_sgid = cid;
-                                tmpl_dolby_iid = ciid;
-                                break;
-                            }
-                        }
-                    }
-                }
-            }
+    for (size_t k = 0; k < n_dolby; k++) {
+        if (dolby[k].pid == PID_DOLBY_CHMIX && an.mfc.post_mfc_in_ch == 4) {
+            apply_dolby_2to4_matrix(dolby[k].blob, dolby[k].len);
         }
-        if (tmpl_dolby_sgid) break;
-    }
-    if (!tmpl_dolby_sgid) {
-        tmpl_dolby_sgid = fallback_sgid;
-        tmpl_dolby_iid = fallback_iid;
-    }
-    if (!tmpl_dolby_sgid) {
-        fprintf(stderr, "acdb_fast_patcher: cannot find 95-param stock Dolby DAP (0x100108db) template\n");
-        free(gkvl3_arr);
-        free(gkvl_arr);
-        free_sgit(sgits, n_sgits);
-        return -1;
-    }
-
-    const uint8_t *mfc80_blob = NULL;
-    if (find_stock_mfc80_blob(&pool->body, &mfc80_blob) != 0) {
-        fprintf(stderr, "acdb_fast_patcher: cannot find stock 80-byte MFC 2->4ch config blob\n");
-        free(gkvl3_arr);
-        free(gkvl_arr);
-        free_sgit(sgits, n_sgits);
-        return -1;
-    }
-    uint8_t mfc80_copy[80];
-    memcpy(mfc80_copy, mfc80_blob, 80);
-
-    /* Extract template Dolby DAP (pid, payload) entries in order. */
-    uint32_t tmpl_cdlu_off = 0;
-    find_cslu_first_cdlu(&cslu->body, tmpl_dolby_sgid, &tmpl_cdlu_off);
-    uint32_t tmpl_cdde_off = rd32(cdlu->body.data, tmpl_cdlu_off + 8);
-    uint32_t tmpl_cddo_off = rd32(cdlu->body.data, tmpl_cdlu_off + 12);
-    uint32_t tmpl_n = rd32(cdde->body.data, tmpl_cdde_off);
-    uint32_t dolby_pids[95];
-    uint8_t *dolby_blobs[95];
-    uint32_t dolby_lens[95];
-    size_t d_idx = 0;
-    for (uint32_t i = 0; i < tmpl_n && d_idx < 95; i++) {
-        uint32_t iid = rd32(cdde->body.data, tmpl_cdde_off + 4 + i * 8);
-        uint32_t pid = rd32(cdde->body.data, tmpl_cdde_off + 8 + i * 8);
-        if (iid != tmpl_dolby_iid) continue;
-        uint32_t po = rd32(cddo->body.data, tmpl_cddo_off + 4 + i * 4);
-        if ((size_t)po + 4 > pool->body.len) {
-            fprintf(stderr, "acdb_fast_patcher: truncated Dolby template param 0x%x\n", pid);
-            for (size_t k = 0; k < d_idx; k++) free(dolby_blobs[k]);
-            free(gkvl3_arr);
-            free(gkvl_arr);
-            free_sgit(sgits, n_sgits);
-            return -1;
+        if (dolby[k].pid == PID_DOLBY_ENABLE && dolby[k].len == 8) {
+            wr32(dolby[k].blob, 4, 0u);
         }
-        uint32_t sz = rd32(pool->body.data, po);
-        uint32_t total = 4 + sz;
-        if ((size_t)po + total > pool->body.len) {
-            fprintf(stderr, "acdb_fast_patcher: truncated Dolby param body 0x%x\n", pid);
-            for (size_t k = 0; k < d_idx; k++) free(dolby_blobs[k]);
-            free(gkvl3_arr);
-            free(gkvl_arr);
-            free_sgit(sgits, n_sgits);
-            return -1;
-        }
-        uint8_t *copy = (uint8_t *)malloc(total);
-        if (!copy) die_oom();
-        memcpy(copy, pool->body.data + po, total);
-        if (pid == PID_DOLBY_CHMIX) apply_dolby_2to4_matrix(copy, total);
-        if (pid == PID_DOLBY_ENABLE && total == 8) wr32(copy, 4, 0u);
-        dolby_pids[d_idx] = pid;
-        dolby_blobs[d_idx] = copy;
-        dolby_lens[d_idx] = total;
-        d_idx++;
     }
-    if (d_idx != 95) {
-        fprintf(stderr, "acdb_fast_patcher: expected 95 Dolby params, got %zu\n", d_idx);
-        for (size_t k = 0; k < d_idx; k++) free(dolby_blobs[k]);
-        free(gkvl3_arr);
-        free(gkvl_arr);
-        free_sgit(sgits, n_sgits);
-        return -1;
-    }
+    sort_mfc_params(an.mfc.params, an.mfc.n_params);
 
-    /* Collect all existing SGIDs, CIDs, and IIDs to guarantee zero collisions. */
+    SgitEntry *sgits = an.sgits;
+    size_t n_sgits = an.n_sgits;
+
     U32Vec used_sgid = {0}, used_iid = {0};
     uint32_t max_iid = 0x5B00u;
     for (size_t i = 0; i < n_sgits; i++) {
@@ -1065,9 +1562,8 @@ static int patch_acdb(Acdb *a, int *already_patched) {
             }
         }
     }
-    /* Also scan existing TMLU to guard against any SGID reuse */
     uint32_t n_tmlu_orig = rd32(tmlu->body.data, 0);
-    TmluEntry *tmlu_arr = (TmluEntry *)calloc(n_tmlu_orig + 12, sizeof(TmluEntry));
+    TmluEntry *tmlu_arr = (TmluEntry *)calloc(n_tmlu_orig + 16, sizeof(TmluEntry));
     if (!tmlu_arr) die_oom();
     for (uint32_t i = 0; i < n_tmlu_orig; i++) {
         size_t o = 4 + (size_t)i * 12;
@@ -1092,16 +1588,15 @@ static int patch_acdb(Acdb *a, int *already_patched) {
     SgitEntry *sgit_new = (SgitEntry *)realloc(sgits, (n_sgits + 10) * sizeof(SgitEntry));
     if (!sgit_new) die_oom();
     sgits = sgit_new;
+    an.sgits = sgits;
 
     uint32_t cslu_cnt = rd32(cslu->body.data, 0);
+    int ll_added = 0, ull_added = 0;
 
-    static const uint32_t mfc_out_fmt[5] = {0x10u, 48000u, 0x00030020u, 0x00020001u, 0x00000003u};
-    static const uint32_t mfc_enable[4]  = {0x0cu, 0u, 0u, 0u};
-
-    if (fast_mask_ll == 0) {
-        for (int g = 0; g < 2; g++) {
+    for (int g = 0; g < 2; g++) {
+        if ((an.ll_stock_mask & (1 << g)) == 0) continue;
         uint32_t src_sg = 0, hub_sg = 0, pp_sg = 0, dev_sg = 0;
-        if (parse_stock_chain(&pool->body, stock[g].graph_off, &src_sg, &hub_sg, &pp_sg, &dev_sg) != 0) {
+        if (parse_stock_chain(&pool->body, an.stock[g].graph_off, &src_sg, &hub_sg, &pp_sg, &dev_sg) != 0) {
             fprintf(stderr, "acdb_fast_patcher: unexpected stock PAL1 speaker graph chain inst=%d\n", g + 1);
             goto fail;
         }
@@ -1114,17 +1609,23 @@ static int patch_acdb(Acdb *a, int *already_patched) {
             fprintf(stderr, "acdb_fast_patcher: missing SCDO edges for inst=%d\n", g + 1);
             goto fail;
         }
-
         const uint8_t *blk_src = NULL, *blk_hub = NULL, *blk_dev = NULL;
         uint32_t sz_src = 0, sz_hub = 0, sz_dev = 0;
-        if (find_cal_subgraph_block(&pool->body, stock[g].cal_off, src_sg, &blk_src, &sz_src) != 0 ||
-            find_cal_subgraph_block(&pool->body, stock[g].cal_off, hub_sg, &blk_hub, &sz_hub) != 0 ||
-            find_cal_subgraph_block(&pool->body, stock[g].cal_off, dev_sg, &blk_dev, &sz_dev) != 0) {
+        if (find_cal_subgraph_block(&pool->body, an.stock[g].cal_off, src_sg, &blk_src, &sz_src) != 0 ||
+            find_cal_subgraph_block(&pool->body, an.stock[g].cal_off, hub_sg, &blk_hub, &sz_hub) != 0 ||
+            find_cal_subgraph_block(&pool->body, an.stock[g].cal_off, dev_sg, &blk_dev, &sz_dev) != 0) {
             fprintf(stderr, "acdb_fast_patcher: missing stock subgraph cal blocks for inst=%d\n", g + 1);
             goto fail;
         }
+        /* Copy reused cal blocks before POOL grows (realloc may move it). */
+        uint8_t *c_src = (uint8_t *)malloc(sz_src ? sz_src : 1);
+        uint8_t *c_hub = (uint8_t *)malloc(sz_hub ? sz_hub : 1);
+        uint8_t *c_dev = (uint8_t *)malloc(sz_dev ? sz_dev : 1);
+        if (!c_src || !c_hub || !c_dev) die_oom();
+        memcpy(c_src, blk_src, sz_src);
+        memcpy(c_hub, blk_hub, sz_hub);
+        memcpy(c_dev, blk_dev, sz_dev);
 
-        /* Allocate collision-free IDs: Dolby SGID + IID, MFC SGID + IID */
         uint32_t dolby_sgid = alloc_unique_u32(&used_sgid, 0xB0007F80u + (uint32_t)g * 0x10u, 0x100u);
         uint32_t mfc_sgid   = alloc_unique_u32(&used_sgid, 0xB0007F61u + (uint32_t)g * 0x10u, 0x100u);
         uint32_t dolby_cid  = 0xE0000000u | (dolby_sgid & 0x0FFFFFFFu);
@@ -1134,67 +1635,11 @@ static int patch_acdb(Acdb *a, int *already_patched) {
         uint32_t mfc_iid    = alloc_unique_u32(&used_iid, max_iid, 1u);
         max_iid = mfc_iid + 1;
 
-        /* 1. Write Dolby DAP calibration params into POOL/CDDE/CDDO/CDLU/CSLU */
-        uint32_t d_pool_off = (uint32_t)pool->body.len;
-        uint32_t d_cdde_off = (uint32_t)cdde->body.len;
-        uint32_t d_cddo_off = (uint32_t)cddo->body.len;
-        buf_append_u32(&cdde->body, 95u);
-        buf_append_u32(&cddo->body, 95u);
-        for (size_t k = 0; k < 95; k++) {
-            uint32_t po = (uint32_t)pool->body.len;
-            buf_append(&pool->body, dolby_blobs[k], dolby_lens[k]);
-            buf_append_u32(&cdde->body, dolby_iid);
-            buf_append_u32(&cdde->body, dolby_pids[k]);
-            buf_append_u32(&cddo->body, po);
-        }
-        uint32_t d_cdlu_off = (uint32_t)cdlu->body.len;
-        buf_append_u32(&cdlu->body, 0u);
-        buf_append_u32(&cdlu->body, 1u);
-        buf_append_u32(&cdlu->body, d_cdde_off);
-        buf_append_u32(&cdlu->body, d_cddo_off);
-        buf_append_u32(&cdlu->body, d_pool_off);
+        emit_module_cal(&pool->body, &cdde->body, &cddo->body, &cdlu->body, &cslu->body,
+                        &cslu_cnt, dolby_sgid, dolby_iid, dolby, n_dolby);
+        emit_module_cal(&pool->body, &cdde->body, &cddo->body, &cdlu->body, &cslu->body,
+                        &cslu_cnt, mfc_sgid, mfc_iid, an.mfc.params, an.mfc.n_params);
 
-        buf_append_u32(&cslu->body, dolby_sgid);
-        buf_append_u32(&cslu->body, 1u);
-        buf_append_u32(&cslu->body, 0u);
-        buf_append_u32(&cslu->body, d_cdlu_off);
-        cslu_cnt++;
-
-        /* 2. Write MFC calibration params into POOL/CDDE/CDDO/CDLU/CSLU */
-        uint32_t m_pool_off = (uint32_t)pool->body.len;
-        uint32_t m_po0 = (uint32_t)pool->body.len;
-        buf_append(&pool->body, mfc80_copy, sizeof(mfc80_copy));
-        uint32_t m_po1 = (uint32_t)pool->body.len;
-        buf_append(&pool->body, mfc_out_fmt, sizeof(mfc_out_fmt));
-        uint32_t m_po2 = (uint32_t)pool->body.len;
-        buf_append(&pool->body, mfc_enable, sizeof(mfc_enable));
-
-        uint32_t m_cdde_off = (uint32_t)cdde->body.len;
-        buf_append_u32(&cdde->body, 3u);
-        buf_append_u32(&cdde->body, mfc_iid); buf_append_u32(&cdde->body, PID_MFC_CONFIG);
-        buf_append_u32(&cdde->body, mfc_iid); buf_append_u32(&cdde->body, PID_MFC_OUT_FMT);
-        buf_append_u32(&cdde->body, mfc_iid); buf_append_u32(&cdde->body, PID_MFC_ENABLE);
-
-        uint32_t m_cddo_off = (uint32_t)cddo->body.len;
-        buf_append_u32(&cddo->body, 3u);
-        buf_append_u32(&cddo->body, m_po0);
-        buf_append_u32(&cddo->body, m_po1);
-        buf_append_u32(&cddo->body, m_po2);
-
-        uint32_t m_cdlu_off = (uint32_t)cdlu->body.len;
-        buf_append_u32(&cdlu->body, 0u);
-        buf_append_u32(&cdlu->body, 1u);
-        buf_append_u32(&cdlu->body, m_cdde_off);
-        buf_append_u32(&cdlu->body, m_cddo_off);
-        buf_append_u32(&cdlu->body, m_pool_off);
-
-        buf_append_u32(&cslu->body, mfc_sgid);
-        buf_append_u32(&cslu->body, 1u);
-        buf_append_u32(&cslu->body, 0u);
-        buf_append_u32(&cslu->body, m_cdlu_off);
-        cslu_cnt++;
-
-        /* 3. Write 5-subgraph topology block in POOL: [byte_len=0x3c, 5, src->hub->mfc->dolby->dev] */
         uint32_t new_graph_off = (uint32_t)pool->body.len;
         const uint32_t topo[16] = {
             0x3Cu,      5u,
@@ -1206,236 +1651,149 @@ static int patch_acdb(Acdb *a, int *already_patched) {
         };
         buf_append(&pool->body, topo, sizeof(topo));
 
-        /* 4. Write 5-subgraph calibration block in POOL */
         Buf cal_blk = {0};
         buf_append_u32(&cal_blk, 5u);
-        buf_append_u32(&cal_blk, src_sg); buf_append_u32(&cal_blk, sz_src); buf_append(&cal_blk, blk_src, sz_src);
-        buf_append_u32(&cal_blk, hub_sg); buf_append_u32(&cal_blk, sz_hub); buf_append(&cal_blk, blk_hub, sz_hub);
+        buf_append_u32(&cal_blk, src_sg); buf_append_u32(&cal_blk, sz_src); buf_append(&cal_blk, c_src, sz_src);
+        buf_append_u32(&cal_blk, hub_sg); buf_append_u32(&cal_blk, sz_hub); buf_append(&cal_blk, c_hub, sz_hub);
         append_pp_subgraph_cal_def(&cal_blk, mfc_sgid, mfc_cid, MID_MFC, mfc_iid);
         append_pp_subgraph_cal_def(&cal_blk, dolby_sgid, dolby_cid, MID_DOLBY_DAP, dolby_iid);
-        buf_append_u32(&cal_blk, dev_sg); buf_append_u32(&cal_blk, sz_dev); buf_append(&cal_blk, blk_dev, sz_dev);
+        buf_append_u32(&cal_blk, dev_sg); buf_append_u32(&cal_blk, sz_dev); buf_append(&cal_blk, c_dev, sz_dev);
+        free(c_src);
+        free(c_hub);
+        free(c_dev);
 
         uint32_t new_cal_off = (uint32_t)pool->body.len;
         buf_append_u32(&pool->body, (uint32_t)cal_blk.len);
         buf_append(&pool->body, cal_blk.data, cal_blk.len);
         free(cal_blk.data);
 
-        /* 5. Add SGIT entries for MFC and Dolby */
-        uint32_t sg_mfc_pl[4]   = {2u, 1u, MID_MFC, mfc_iid};
-        uint32_t sg_dolby_pl[4] = {2u, 1u, MID_DOLBY_DAP, dolby_iid};
-        sgits[n_sgits].sgid = mfc_sgid;
-        sgits[n_sgits].unk = 1u;
-        sgits[n_sgits].payload_sz = 16u;
-        sgits[n_sgits].payload = (uint8_t *)malloc(16u);
-        memcpy(sgits[n_sgits].payload, sg_mfc_pl, 16u);
-        n_sgits++;
+        add_sgit_single(sgits, &n_sgits, mfc_sgid, MID_MFC, mfc_iid);
+        add_sgit_single(sgits, &n_sgits, dolby_sgid, MID_DOLBY_DAP, dolby_iid);
+        an.n_sgits = n_sgits;
 
-        sgits[n_sgits].sgid = dolby_sgid;
-        sgits[n_sgits].unk = 1u;
-        sgits[n_sgits].payload_sz = 16u;
-        sgits[n_sgits].payload = (uint8_t *)malloc(16u);
-        memcpy(sgits[n_sgits].payload, sg_dolby_pl, 16u);
-        n_sgits++;
+        tmlu_arr[n_tmlu++] = (TmluEntry){mfc_sgid, TAG_MFC, append_tmde_tag(&tmde->body, MID_MFC, mfc_iid)};
+        tmlu_arr[n_tmlu++] = (TmluEntry){dolby_sgid, TAG_DOLBY_DAP,
+                                         append_tmde_tag(&tmde->body, MID_DOLBY_DAP, dolby_iid)};
 
-        /* 6. Add TMLU/TMDE entries for TAG_MFC and TAG_DOLBY_DAP */
-        tmlu_arr[n_tmlu].sgid = mfc_sgid;
-        tmlu_arr[n_tmlu].tag = TAG_MFC;
-        tmlu_arr[n_tmlu].tmde_off = append_tmde_tag(&tmde->body, MID_MFC, mfc_iid);
-        n_tmlu++;
-
-        tmlu_arr[n_tmlu].sgid = dolby_sgid;
-        tmlu_arr[n_tmlu].tag = TAG_DOLBY_DAP;
-        tmlu_arr[n_tmlu].tmde_off = append_tmde_tag(&tmde->body, MID_DOLBY_DAP, dolby_iid);
-        n_tmlu++;
-
-        /* 7. Add SCLU/SCDO connections: dev <- dolby <- mfc <- hub */
         uint32_t sc0 = append_scdo_conn(&pool->body, &scdo->body, dev_iid, dev_port, dolby_iid, 2u);
         uint32_t sc1 = append_scdo_conn(&pool->body, &scdo->body, dolby_iid, 1u, mfc_iid, 2u);
         uint32_t sc2 = append_scdo_conn(&pool->body, &scdo->body, mfc_iid, 1u, hub_iid, hub_port);
-
         sclu_arr[n_sclu++] = (ScluEntry){dev_sg, dolby_sgid, 0u, sc0};
         sclu_arr[n_sclu++] = (ScluEntry){dolby_sgid, mfc_sgid, 0u, sc1};
         sclu_arr[n_sclu++] = (ScluEntry){mfc_sgid, hub_sg, 0u, sc2};
 
-        /* 8. Add new 4-key graph record (inst + 0x7f10) */
-        Gkvl4Entry *ne = &gkvl_arr[n_gkvl++];
+        Gkvl4Entry *ne = &an.gkvl_arr[an.n_gkvl++];
         ne->keys[0] = VAL_PAL1_STREAM;
         ne->keys[1] = VAL_SPEAKER_DEV;
         ne->keys[2] = (uint32_t)(g + 1) + FAST_INST_OFFSET;
-        ne->keys[3] = VAL_VOL_DEFAULT;
+        ne->keys[3] = an.ll_devpp;
         ne->graph_off = new_graph_off;
         ne->cal_off = new_cal_off;
-        }
+        ll_added++;
     }
 
-    if (fast_mask_ull == 0) {
-        for (int g = 0; g < 2; g++) {
-            uint32_t src_sg = 0, pp_sg = 0, dev_sg = 0;
-            if (parse_stock_ull_chain(&pool->body, stock_ull[g].graph_off,
-                                      &src_sg, &pp_sg, &dev_sg) != 0) {
-                fprintf(stderr, "acdb_fast_patcher: unexpected stock ULL speaker graph chain inst=%d\n", g + 1);
-                goto fail;
-            }
-            uint32_t dev_iid = 0, dev_port = 0, pp_out_iid = 0, pp_out_port = 0;
-            uint32_t pp_in_iid = 0, pp_in_port = 0, spk_iid = 0, spk_port = 0;
-            if (find_scdo_block(&sclu->body, &scdo->body, &pool->body, dev_sg, pp_sg,
-                                &dev_iid, &dev_port, &pp_out_iid, &pp_out_port) != 0 ||
-                find_scdo_block(&sclu->body, &scdo->body, &pool->body, pp_sg, src_sg,
-                                &pp_in_iid, &pp_in_port, &spk_iid, &spk_port) != 0) {
-                fprintf(stderr, "acdb_fast_patcher: missing ULL SCDO edges for inst=%d\n", g + 1);
-                goto fail;
-            }
-
-            const uint8_t *blk_src = NULL, *blk_dev = NULL;
-            uint32_t sz_src = 0, sz_dev = 0;
-            if (find_cal_subgraph_block(&pool->body, stock_ull[g].cal_off, src_sg, &blk_src, &sz_src) != 0 ||
-                find_cal_subgraph_block(&pool->body, stock_ull[g].cal_off, dev_sg, &blk_dev, &sz_dev) != 0) {
-                fprintf(stderr, "acdb_fast_patcher: missing stock ULL subgraph cal blocks for inst=%d\n", g + 1);
-                goto fail;
-            }
-
-            uint32_t dolby_sgid = alloc_unique_u32(&used_sgid, 0xB0007FA0u + (uint32_t)g * 0x10u, 0x100u);
-            uint32_t mfc_sgid   = alloc_unique_u32(&used_sgid, 0xB0007FA1u + (uint32_t)g * 0x10u, 0x100u);
-            uint32_t dolby_cid  = 0xE0000000u | (dolby_sgid & 0x0FFFFFFFu);
-            uint32_t mfc_cid    = 0xE0000000u | (mfc_sgid & 0x0FFFFFFFu);
-            uint32_t dolby_iid  = alloc_unique_u32(&used_iid, max_iid, 1u);
-            max_iid = dolby_iid + 1;
-            uint32_t mfc_iid    = alloc_unique_u32(&used_iid, max_iid, 1u);
-            max_iid = mfc_iid + 1;
-
-            /* 1. Dolby DAP 95-param calibration */
-            uint32_t d_pool_off = (uint32_t)pool->body.len;
-            uint32_t d_cdde_off = (uint32_t)cdde->body.len;
-            uint32_t d_cddo_off = (uint32_t)cddo->body.len;
-            buf_append_u32(&cdde->body, 95u);
-            buf_append_u32(&cddo->body, 95u);
-            for (size_t k = 0; k < 95; k++) {
-                uint32_t po = (uint32_t)pool->body.len;
-                buf_append(&pool->body, dolby_blobs[k], dolby_lens[k]);
-                buf_append_u32(&cdde->body, dolby_iid);
-                buf_append_u32(&cdde->body, dolby_pids[k]);
-                buf_append_u32(&cddo->body, po);
-            }
-            uint32_t d_cdlu_off = (uint32_t)cdlu->body.len;
-            buf_append_u32(&cdlu->body, 0u);
-            buf_append_u32(&cdlu->body, 1u);
-            buf_append_u32(&cdlu->body, d_cdde_off);
-            buf_append_u32(&cdlu->body, d_cddo_off);
-            buf_append_u32(&cdlu->body, d_pool_off);
-
-            buf_append_u32(&cslu->body, dolby_sgid);
-            buf_append_u32(&cslu->body, 1u);
-            buf_append_u32(&cslu->body, 0u);
-            buf_append_u32(&cslu->body, d_cdlu_off);
-            cslu_cnt++;
-
-            /* 2. MFC 3-param calibration */
-            uint32_t m_pool_off = (uint32_t)pool->body.len;
-            uint32_t m_po0 = (uint32_t)pool->body.len;
-            buf_append(&pool->body, mfc80_copy, sizeof(mfc80_copy));
-            uint32_t m_po1 = (uint32_t)pool->body.len;
-            buf_append(&pool->body, mfc_out_fmt, sizeof(mfc_out_fmt));
-            uint32_t m_po2 = (uint32_t)pool->body.len;
-            buf_append(&pool->body, mfc_enable, sizeof(mfc_enable));
-
-            uint32_t m_cdde_off = (uint32_t)cdde->body.len;
-            buf_append_u32(&cdde->body, 3u);
-            buf_append_u32(&cdde->body, mfc_iid); buf_append_u32(&cdde->body, PID_MFC_CONFIG);
-            buf_append_u32(&cdde->body, mfc_iid); buf_append_u32(&cdde->body, PID_MFC_OUT_FMT);
-            buf_append_u32(&cdde->body, mfc_iid); buf_append_u32(&cdde->body, PID_MFC_ENABLE);
-
-            uint32_t m_cddo_off = (uint32_t)cddo->body.len;
-            buf_append_u32(&cddo->body, 3u);
-            buf_append_u32(&cddo->body, m_po0);
-            buf_append_u32(&cddo->body, m_po1);
-            buf_append_u32(&cddo->body, m_po2);
-
-            uint32_t m_cdlu_off = (uint32_t)cdlu->body.len;
-            buf_append_u32(&cdlu->body, 0u);
-            buf_append_u32(&cdlu->body, 1u);
-            buf_append_u32(&cdlu->body, m_cdde_off);
-            buf_append_u32(&cdlu->body, m_cddo_off);
-            buf_append_u32(&cdlu->body, m_pool_off);
-
-            buf_append_u32(&cslu->body, mfc_sgid);
-            buf_append_u32(&cslu->body, 1u);
-            buf_append_u32(&cslu->body, 0u);
-            buf_append_u32(&cslu->body, m_cdlu_off);
-            cslu_cnt++;
-
-            /* 3. 4-subgraph topology block: [byte_len=0x30, 4, src->mfc->dolby->dev] */
-            uint32_t new_graph_off = (uint32_t)pool->body.len;
-            const uint32_t topo[13] = {
-                0x30u,      4u,
-                src_sg,     0u,
-                mfc_sgid,   1u, src_sg,
-                dolby_sgid, 1u, mfc_sgid,
-                dev_sg,     1u, dolby_sgid
-            };
-            buf_append(&pool->body, topo, sizeof(topo));
-
-            /* 4. 4-subgraph calibration block */
-            Buf cal_blk = {0};
-            buf_append_u32(&cal_blk, 4u);
-            buf_append_u32(&cal_blk, src_sg); buf_append_u32(&cal_blk, sz_src); buf_append(&cal_blk, blk_src, sz_src);
-            append_pp_subgraph_cal_def(&cal_blk, mfc_sgid, mfc_cid, MID_MFC, mfc_iid);
-            append_pp_subgraph_cal_def(&cal_blk, dolby_sgid, dolby_cid, MID_DOLBY_DAP, dolby_iid);
-            buf_append_u32(&cal_blk, dev_sg); buf_append_u32(&cal_blk, sz_dev); buf_append(&cal_blk, blk_dev, sz_dev);
-
-            uint32_t new_cal_off = (uint32_t)pool->body.len;
-            buf_append_u32(&pool->body, (uint32_t)cal_blk.len);
-            buf_append(&pool->body, cal_blk.data, cal_blk.len);
-            free(cal_blk.data);
-
-            /* 5. SGIT entries */
-            uint32_t sg_mfc_pl[4]   = {2u, 1u, MID_MFC, mfc_iid};
-            uint32_t sg_dolby_pl[4] = {2u, 1u, MID_DOLBY_DAP, dolby_iid};
-            sgits[n_sgits].sgid = mfc_sgid;
-            sgits[n_sgits].unk = 1u;
-            sgits[n_sgits].payload_sz = 16u;
-            sgits[n_sgits].payload = (uint8_t *)malloc(16u);
-            memcpy(sgits[n_sgits].payload, sg_mfc_pl, 16u);
-            n_sgits++;
-
-            sgits[n_sgits].sgid = dolby_sgid;
-            sgits[n_sgits].unk = 1u;
-            sgits[n_sgits].payload_sz = 16u;
-            sgits[n_sgits].payload = (uint8_t *)malloc(16u);
-            memcpy(sgits[n_sgits].payload, sg_dolby_pl, 16u);
-            n_sgits++;
-
-            /* 6. TMLU/TMDE entries */
-            uint32_t mfc_tmde = append_tmde_tag(&tmde->body, MID_MFC, mfc_iid);
-            tmlu_arr[n_tmlu++] = (TmluEntry){mfc_sgid, TAG_MFC, mfc_tmde};
-            if (tmlu_has_tag(tmlu_arr, n_tmlu_orig, pp_sg, TAG_MFC_ALT)) {
-                tmlu_arr[n_tmlu++] = (TmluEntry){mfc_sgid, TAG_MFC_ALT, mfc_tmde};
-            }
-            tmlu_arr[n_tmlu++] = (TmluEntry){dolby_sgid, TAG_DOLBY_DAP,
-                                             append_tmde_tag(&tmde->body, MID_DOLBY_DAP, dolby_iid)};
-
-            /* 7. SCLU/SCDO connections: dev <- dolby <- mfc <- src */
-            uint32_t sc0 = append_scdo_conn(&pool->body, &scdo->body, dev_iid, dev_port, dolby_iid, 2u);
-            uint32_t sc1 = append_scdo_conn(&pool->body, &scdo->body, dolby_iid, 1u, mfc_iid, 2u);
-            uint32_t sc2 = append_scdo_conn(&pool->body, &scdo->body, mfc_iid, 1u, spk_iid, spk_port);
-
-            sclu_arr[n_sclu++] = (ScluEntry){dev_sg, dolby_sgid, 0u, sc0};
-            sclu_arr[n_sclu++] = (ScluEntry){dolby_sgid, mfc_sgid, 0u, sc1};
-            sclu_arr[n_sclu++] = (ScluEntry){mfc_sgid, src_sg, 0u, sc2};
-
-            /* 8. Add new 3-key graph record (inst + 0x7f10) */
-            Gkvl3Entry *ne = &gkvl3_arr[n_gkvl3++];
-            ne->keys[0] = VAL_ULL_STREAM;
-            ne->keys[1] = VAL_SPEAKER_DEV;
-            ne->keys[2] = (uint32_t)(g + 1) + FAST_INST_OFFSET;
-            ne->graph_off = new_graph_off;
-            ne->cal_off = new_cal_off;
+    for (int g = 0; g < 2; g++) {
+        if ((an.ull_stock_mask & (1 << g)) == 0) continue;
+        uint32_t src_sg = 0, pp_sg = 0, dev_sg = 0;
+        if (parse_stock_ull_chain(&pool->body, an.stock_ull[g].graph_off, &src_sg, &pp_sg, &dev_sg) != 0) {
+            fprintf(stderr, "acdb_fast_patcher: unexpected stock ULL speaker graph chain inst=%d; skipping ULL\n", g + 1);
+            continue;
         }
+        uint32_t dev_iid = 0, dev_port = 0, pp_out_iid = 0, pp_out_port = 0;
+        uint32_t pp_in_iid = 0, pp_in_port = 0, spk_iid = 0, spk_port = 0;
+        if (find_scdo_block(&sclu->body, &scdo->body, &pool->body, dev_sg, pp_sg,
+                            &dev_iid, &dev_port, &pp_out_iid, &pp_out_port) != 0 ||
+            find_scdo_block(&sclu->body, &scdo->body, &pool->body, pp_sg, src_sg,
+                            &pp_in_iid, &pp_in_port, &spk_iid, &spk_port) != 0) {
+            fprintf(stderr, "acdb_fast_patcher: missing ULL SCDO edges for inst=%d; skipping ULL\n", g + 1);
+            continue;
+        }
+        const uint8_t *blk_src = NULL, *blk_dev = NULL;
+        uint32_t sz_src = 0, sz_dev = 0;
+        if (find_cal_subgraph_block(&pool->body, an.stock_ull[g].cal_off, src_sg, &blk_src, &sz_src) != 0 ||
+            find_cal_subgraph_block(&pool->body, an.stock_ull[g].cal_off, dev_sg, &blk_dev, &sz_dev) != 0) {
+            fprintf(stderr, "acdb_fast_patcher: missing stock ULL cal blocks for inst=%d; skipping ULL\n", g + 1);
+            continue;
+        }
+        uint8_t *c_src = (uint8_t *)malloc(sz_src ? sz_src : 1);
+        uint8_t *c_dev = (uint8_t *)malloc(sz_dev ? sz_dev : 1);
+        if (!c_src || !c_dev) die_oom();
+        memcpy(c_src, blk_src, sz_src);
+        memcpy(c_dev, blk_dev, sz_dev);
+
+        uint32_t dolby_sgid = alloc_unique_u32(&used_sgid, 0xB0007FA0u + (uint32_t)g * 0x10u, 0x100u);
+        uint32_t mfc_sgid   = alloc_unique_u32(&used_sgid, 0xB0007FA1u + (uint32_t)g * 0x10u, 0x100u);
+        uint32_t dolby_cid  = 0xE0000000u | (dolby_sgid & 0x0FFFFFFFu);
+        uint32_t mfc_cid    = 0xE0000000u | (mfc_sgid & 0x0FFFFFFFu);
+        uint32_t dolby_iid  = alloc_unique_u32(&used_iid, max_iid, 1u);
+        max_iid = dolby_iid + 1;
+        uint32_t mfc_iid    = alloc_unique_u32(&used_iid, max_iid, 1u);
+        max_iid = mfc_iid + 1;
+
+        emit_module_cal(&pool->body, &cdde->body, &cddo->body, &cdlu->body, &cslu->body,
+                        &cslu_cnt, dolby_sgid, dolby_iid, dolby, n_dolby);
+        emit_module_cal(&pool->body, &cdde->body, &cddo->body, &cdlu->body, &cslu->body,
+                        &cslu_cnt, mfc_sgid, mfc_iid, an.mfc.params, an.mfc.n_params);
+
+        uint32_t new_graph_off = (uint32_t)pool->body.len;
+        const uint32_t topo[13] = {
+            0x30u,      4u,
+            src_sg,     0u,
+            mfc_sgid,   1u, src_sg,
+            dolby_sgid, 1u, mfc_sgid,
+            dev_sg,     1u, dolby_sgid
+        };
+        buf_append(&pool->body, topo, sizeof(topo));
+
+        Buf cal_blk = {0};
+        buf_append_u32(&cal_blk, 4u);
+        buf_append_u32(&cal_blk, src_sg); buf_append_u32(&cal_blk, sz_src); buf_append(&cal_blk, c_src, sz_src);
+        append_pp_subgraph_cal_def(&cal_blk, mfc_sgid, mfc_cid, MID_MFC, mfc_iid);
+        append_pp_subgraph_cal_def(&cal_blk, dolby_sgid, dolby_cid, MID_DOLBY_DAP, dolby_iid);
+        buf_append_u32(&cal_blk, dev_sg); buf_append_u32(&cal_blk, sz_dev); buf_append(&cal_blk, c_dev, sz_dev);
+        free(c_src);
+        free(c_dev);
+
+        uint32_t new_cal_off = (uint32_t)pool->body.len;
+        buf_append_u32(&pool->body, (uint32_t)cal_blk.len);
+        buf_append(&pool->body, cal_blk.data, cal_blk.len);
+        free(cal_blk.data);
+
+        add_sgit_single(sgits, &n_sgits, mfc_sgid, MID_MFC, mfc_iid);
+        add_sgit_single(sgits, &n_sgits, dolby_sgid, MID_DOLBY_DAP, dolby_iid);
+        an.n_sgits = n_sgits;
+
+        uint32_t mfc_tmde = append_tmde_tag(&tmde->body, MID_MFC, mfc_iid);
+        tmlu_arr[n_tmlu++] = (TmluEntry){mfc_sgid, TAG_MFC, mfc_tmde};
+        if (tmlu_has_tag(tmlu_arr, n_tmlu_orig, pp_sg, TAG_MFC_ALT)) {
+            tmlu_arr[n_tmlu++] = (TmluEntry){mfc_sgid, TAG_MFC_ALT, mfc_tmde};
+        }
+        tmlu_arr[n_tmlu++] = (TmluEntry){dolby_sgid, TAG_DOLBY_DAP,
+                                         append_tmde_tag(&tmde->body, MID_DOLBY_DAP, dolby_iid)};
+
+        uint32_t sc0 = append_scdo_conn(&pool->body, &scdo->body, dev_iid, dev_port, dolby_iid, 2u);
+        uint32_t sc1 = append_scdo_conn(&pool->body, &scdo->body, dolby_iid, 1u, mfc_iid, 2u);
+        uint32_t sc2 = append_scdo_conn(&pool->body, &scdo->body, mfc_iid, 1u, spk_iid, spk_port);
+        sclu_arr[n_sclu++] = (ScluEntry){dev_sg, dolby_sgid, 0u, sc0};
+        sclu_arr[n_sclu++] = (ScluEntry){dolby_sgid, mfc_sgid, 0u, sc1};
+        sclu_arr[n_sclu++] = (ScluEntry){mfc_sgid, src_sg, 0u, sc2};
+
+        Gkvl3Entry *ne = &an.gkvl3_arr[an.n_gkvl3++];
+        ne->keys[0] = VAL_ULL_STREAM;
+        ne->keys[1] = VAL_SPEAKER_DEV;
+        ne->keys[2] = (uint32_t)(g + 1) + FAST_INST_OFFSET;
+        ne->graph_off = new_graph_off;
+        ne->cal_off = new_cal_off;
+        ull_added++;
     }
 
-    /* Update CSLU count */
+    if (ll_added == 0) {
+        fprintf(stderr, "acdb_fast_patcher: no speaker LL graph could be patched\n");
+        goto fail;
+    }
+
     wr32(cslu->body.data, 0, cslu_cnt);
 
-    /* Rebuild sorted TMLU */
     qsort(tmlu_arr, n_tmlu, sizeof(TmluEntry), cmp_tmlu);
     {
         Buf nb = {0};
@@ -1449,7 +1807,6 @@ static int patch_acdb(Acdb *a, int *already_patched) {
         tmlu->body = nb;
     }
 
-    /* Rebuild sorted SCLU */
     qsort(sclu_arr, n_sclu, sizeof(ScluEntry), cmp_sclu);
     {
         Buf nb = {0};
@@ -1464,125 +1821,146 @@ static int patch_acdb(Acdb *a, int *already_patched) {
         sclu->body = nb;
     }
 
-    /* Rebuild sorted SGIT */
     rebuild_sgit(&sgit->body, sgits, n_sgits);
 
-    /* Append new sorted 4-key group to GKVL if modified */
-    if (fast_mask_ll == 0) {
-        qsort(gkvl_arr, n_gkvl, sizeof(Gkvl4Entry), cmp_gkvl4);
+    {
+        qsort(an.gkvl_arr, an.n_gkvl, sizeof(Gkvl4Entry), cmp_gkvl4);
         uint32_t new_gkvl_off = (uint32_t)gkvl->body.len;
         buf_append_u32(&gkvl->body, 4u);
-        buf_append_u32(&gkvl->body, (uint32_t)n_gkvl);
-        for (size_t i = 0; i < n_gkvl; i++) {
-            buf_append_u32(&gkvl->body, gkvl_arr[i].keys[0]);
-            buf_append_u32(&gkvl->body, gkvl_arr[i].keys[1]);
-            buf_append_u32(&gkvl->body, gkvl_arr[i].keys[2]);
-            buf_append_u32(&gkvl->body, gkvl_arr[i].keys[3]);
-            buf_append_u32(&gkvl->body, gkvl_arr[i].graph_off);
-            buf_append_u32(&gkvl->body, gkvl_arr[i].cal_off);
+        buf_append_u32(&gkvl->body, (uint32_t)an.n_gkvl);
+        for (size_t i = 0; i < an.n_gkvl; i++) {
+            buf_append_u32(&gkvl->body, an.gkvl_arr[i].keys[0]);
+            buf_append_u32(&gkvl->body, an.gkvl_arr[i].keys[1]);
+            buf_append_u32(&gkvl->body, an.gkvl_arr[i].keys[2]);
+            buf_append_u32(&gkvl->body, an.gkvl_arr[i].keys[3]);
+            buf_append_u32(&gkvl->body, an.gkvl_arr[i].graph_off);
+            buf_append_u32(&gkvl->body, an.gkvl_arr[i].cal_off);
         }
-        wr32(gkvt->body.data, gkvt_ptr_off, new_gkvl_off);
+        wr32(gkvt->body.data, an.gkvt_ptr_off, new_gkvl_off);
     }
 
-    /* Append new sorted 3-key ULL group to GKVL if modified */
-    if (fast_mask_ull == 0) {
-        qsort(gkvl3_arr, n_gkvl3, sizeof(Gkvl3Entry), cmp_gkvl3);
+    if (ull_added > 0) {
+        qsort(an.gkvl3_arr, an.n_gkvl3, sizeof(Gkvl3Entry), cmp_gkvl3);
         uint32_t new_gkvl3_off = (uint32_t)gkvl->body.len;
         buf_append_u32(&gkvl->body, 3u);
-        buf_append_u32(&gkvl->body, (uint32_t)n_gkvl3);
-        for (size_t i = 0; i < n_gkvl3; i++) {
-            buf_append_u32(&gkvl->body, gkvl3_arr[i].keys[0]);
-            buf_append_u32(&gkvl->body, gkvl3_arr[i].keys[1]);
-            buf_append_u32(&gkvl->body, gkvl3_arr[i].keys[2]);
-            buf_append_u32(&gkvl->body, gkvl3_arr[i].graph_off);
-            buf_append_u32(&gkvl->body, gkvl3_arr[i].cal_off);
+        buf_append_u32(&gkvl->body, (uint32_t)an.n_gkvl3);
+        for (size_t i = 0; i < an.n_gkvl3; i++) {
+            buf_append_u32(&gkvl->body, an.gkvl3_arr[i].keys[0]);
+            buf_append_u32(&gkvl->body, an.gkvl3_arr[i].keys[1]);
+            buf_append_u32(&gkvl->body, an.gkvl3_arr[i].keys[2]);
+            buf_append_u32(&gkvl->body, an.gkvl3_arr[i].graph_off);
+            buf_append_u32(&gkvl->body, an.gkvl3_arr[i].cal_off);
         }
-        wr32(gkvt->body.data, gkvt3_ptr_off, new_gkvl3_off);
+        wr32(gkvt->body.data, an.gkvt3_ptr_off, new_gkvl3_off);
     }
 
-    for (size_t k = 0; k < 95; k++) free(dolby_blobs[k]);
+    fprintf(stderr, "acdb_fast_patcher: speaker=%dch post_mfc_in=%dch %uHz/%dbit devpp=0x%x ll=%d ull=%d matrix_2to4=%d\n",
+            an.mfc.speaker_channels, an.mfc.post_mfc_in_ch, an.mfc.speaker_sr, an.mfc.speaker_bits,
+            an.ll_devpp, ll_added, ull_added, an.mfc.post_mfc_in_ch == 4 ? 1 : 0);
+
+    free_param_blobs(dolby, n_dolby);
     free(used_sgid.data);
     free(used_iid.data);
     free(tmlu_arr);
     free(sclu_arr);
-    free(gkvl3_arr);
-    free(gkvl_arr);
-    free_sgit(sgits, n_sgits);
+    free_analysis(&an);
     return 0;
 
 fail:
-    for (size_t k = 0; k < 95; k++) free(dolby_blobs[k]);
+    free_param_blobs(dolby, n_dolby);
     free(used_sgid.data);
     free(used_iid.data);
     free(tmlu_arr);
     free(sclu_arr);
-    free(gkvl3_arr);
-    free(gkvl_arr);
-    free_sgit(sgits, n_sgits);
+    an.n_sgits = n_sgits;
+    free_analysis(&an);
     return -1;
 }
 
+static const char *state_of(const Analysis *an) {
+    if (!an->ll_loaded) return "unsupported";
+    if (an->ll_fast_mask == 0 && an->ull_fast_mask == 0) return "stock";
+    if (an->ll_fast_mask == an->ll_stock_mask && an->ull_fast_mask == an->ull_stock_mask) return "patched";
+    return "partial";
+}
+
 static int check_acdb(Acdb *a) {
-    Chunk *sgit = acdb_find(a, "SGIT");
-    if (!sgit) {
-        fprintf(stderr, "acdb_fast_patcher: missing SGIT\n");
+    Analysis an;
+    analyze_acdb(a, &an);
+    if (!an.ll_loaded) {
+        fprintf(stderr, "acdb_fast_patcher: %s\n", an.err[0] ? an.err : "unsupported");
+        free_analysis(&an);
         return -1;
     }
-    SgitEntry *sgits = NULL;
-    size_t n_sgits = 0;
-    if (parse_sgit(&sgit->body, &sgits, &n_sgits) != 0) return -1;
-    size_t gkvt_ptr_off = 0, n_gkvl = 0;
-    Gkvl4Entry *gkvl_arr = NULL;
-    Gkvl4Entry stock[2] = {0};
-    int fast_mask_ll = 0;
-    int rc = check_and_load_4key(a, sgits, n_sgits, &gkvt_ptr_off, &gkvl_arr, &n_gkvl,
-                                 &fast_mask_ll, &stock[0], &stock[1]);
-    size_t gkvt3_ptr_off = 0, n_gkvl3 = 0;
-    Gkvl3Entry *gkvl3_arr = NULL;
-    Gkvl3Entry stock_ull[2] = {0};
-    int fast_mask_ull = 0;
-    if (rc == 0) {
-        rc = check_and_load_3key(a, sgits, n_sgits, &gkvt3_ptr_off, &gkvl3_arr, &n_gkvl3,
-                                 &fast_mask_ull, &stock_ull[0], &stock_ull[1]);
-    }
-    free(gkvl3_arr);
-    free(gkvl_arr);
-    free_sgit(sgits, n_sgits);
-    if (rc != 0) return -1;
-    if (fast_mask_ll == 3 && fast_mask_ull == 3) {
-        printf("patched\n");
-        return 0;
-    } else if (fast_mask_ll == 0 && fast_mask_ull == 0) {
-        printf("stock\n");
-        return 0;
+    const char *st = state_of(&an);
+    int rc = 0;
+    if (strcmp(st, "partial") == 0) {
+        printf("partial:ll=%d/%d,ull=%d/%d\n", an.ll_fast_mask, an.ll_stock_mask,
+               an.ull_fast_mask, an.ull_stock_mask);
+        rc = 1;
     } else {
-        printf("partial:ll=%d,ull=%d\n", fast_mask_ll, fast_mask_ull);
-        return 1;
+        printf("%s\n", st);
     }
+    free_analysis(&an);
+    return rc;
+}
+
+static int inspect_acdb(Acdb *a) {
+    Analysis an;
+    int rc = analyze_acdb(a, &an);
+    printf("acdb_valid=1\n");
+    printf("dolby_found=%d\n", an.dt.found);
+    printf("dolby_sg=0x%08x\n", an.dt.dolby_sgid);
+    printf("dolby_iid=0x%x\n", an.dt.dolby_iid);
+    printf("dolby_params=%zu\n", an.dolby_params);
+    printf("post_mfc_found=%d\n", an.mfc.found);
+    printf("post_mfc_iid=0x%x\n", an.mfc.mfc_iid);
+    printf("post_mfc_in_ch=%d\n", an.mfc.post_mfc_in_ch);
+    printf("speaker_channels=%d\n", an.mfc.speaker_channels);
+    printf("speaker_sr=%u\n", an.mfc.speaker_sr);
+    printf("speaker_bits=%d\n", an.mfc.speaker_bits);
+    printf("matrix_2to4=%d\n", an.mfc.post_mfc_in_ch == 4 ? 1 : 0);
+    printf("ll_devpp=0x%08x\n", an.ll_devpp);
+    printf("ll_instances=%d\n", popcount_u32(an.ll_stock_mask));
+    printf("ull_instances=%d\n", popcount_u32(an.ull_stock_mask));
+    printf("state=%s\n", rc == 0 ? state_of(&an) : "unsupported");
+    printf("error=%s\n", an.err[0] ? an.err : "none");
+    free_analysis(&an);
+    return rc == 0 ? 0 : 1;
+}
+
+static int load_acdb(const char *path, Acdb *a, uint8_t **out_raw, size_t *out_len) {
+    size_t len = 0;
+    uint8_t *raw = read_file(path, &len);
+    if (!raw) return -1;
+    if (acdb_parse(raw, len, a) != 0) {
+        free(raw);
+        return -1;
+    }
+    *out_raw = raw;
+    *out_len = len;
+    return 0;
 }
 
 int main(int argc, char **argv) {
-    if (argc == 3 && strcmp(argv[1], "check") == 0) {
-        size_t len = 0;
-        uint8_t *raw = read_file(argv[2], &len);
-        if (!raw) return 2;
+    if (argc == 3 && (strcmp(argv[1], "check") == 0 || strcmp(argv[1], "inspect") == 0)) {
         Acdb a;
-        int rc = acdb_parse(raw, len, &a);
+        uint8_t *raw = NULL;
+        size_t len = 0;
+        if (load_acdb(argv[2], &a, &raw, &len) != 0) {
+            if (strcmp(argv[1], "inspect") == 0) printf("acdb_valid=0\nstate=invalid\n");
+            return 2;
+        }
         free(raw);
-        if (rc != 0) return 2;
-        rc = check_acdb(&a);
+        int rc = (argv[1][0] == 'c') ? check_acdb(&a) : inspect_acdb(&a);
         acdb_free(&a);
         return rc;
     }
     if (argc == 4 && strcmp(argv[1], "patch") == 0) {
-        size_t len = 0;
-        uint8_t *raw = read_file(argv[2], &len);
-        if (!raw) return 2;
         Acdb a;
-        if (acdb_parse(raw, len, &a) != 0) {
-            free(raw);
-            return 2;
-        }
+        uint8_t *raw = NULL;
+        size_t len = 0;
+        if (load_acdb(argv[2], &a, &raw, &len) != 0) return 2;
         int already = 0;
         if (patch_acdb(&a, &already) != 0) {
             acdb_free(&a);
@@ -1609,7 +1987,7 @@ int main(int argc, char **argv) {
                len, out_len, (ptrdiff_t)out_len - (ptrdiff_t)len);
         return 0;
     }
-    fprintf(stderr, "Usage:\n  %s patch <input.acdb> <output.acdb>\n  %s check <input.acdb>\n",
-            argv[0], argv[0]);
+    fprintf(stderr, "Usage:\n  %s inspect <input.acdb>\n  %s patch <input.acdb> <output.acdb>\n  %s check <input.acdb>\n",
+            argv[0], argv[0], argv[0]);
     return 2;
 }

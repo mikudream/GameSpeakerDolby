@@ -54,7 +54,7 @@
     $("val-hal").textContent = st.hal_hook_ready ? "已挂载" : "未挂载";
     $("sub-hal").textContent = "PID " + (st.hal_pid || "-");
     $("val-acdb").textContent = st.acdb_ok ? "已就绪" : "异常";
-    $("sub-acdb").textContent = "prop=" + (st.request_prop || "-");
+    $("sub-acdb").textContent = (st.speaker_channels ? st.speaker_channels + " 声道外放 · " : "") + "prop=" + (st.request_prop || "-");
     $("val-route").textContent = routeText(st.route);
     $("sub-route").textContent = "Dolby " + (st.dolby_active ? "ON" : "OFF");
     $("val-hits").textContent = String(st.hal_hits ?? 0);

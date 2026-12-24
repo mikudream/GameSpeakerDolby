@@ -53,9 +53,11 @@ constexpr const char *kStatusFile     = "/dev/.GameSpeakerDolby/status.json";
 constexpr const char *kStatusTmp      = "/dev/.GameSpeakerDolby/status.json.tmp";
 constexpr const char *kLockFile       = "/dev/.GameSpeakerDolby/daemon.lock";
 constexpr const char *kPidFile        = "/dev/.GameSpeakerDolby/daemon.pid";
-constexpr const char *kModAcdbPath    = "/data/adb/modules/GameSpeakerDolby/odm/etc/acdbdata/Mi/Mi_acdb_cal.acdb";
-constexpr const char *kLiveAcdbPath   = "/odm/etc/acdbdata/Mi/Mi_acdb_cal.acdb";
+constexpr const char *kModRoot        = "/data/adb/modules/GameSpeakerDolby";
+constexpr const char *kDeviceConf     = "/data/adb/GameSpeakerDolby/device.conf";
+constexpr const char *kDefaultAcdbRel = "odm/etc/acdbdata/Mi/Mi_acdb_cal.acdb";
 constexpr const char *kRequestProp    = "vendor.audio.fastdolby.request";
+constexpr const char *kLlDevppProp    = "vendor.audio.fastdolby.ll_devpp";
 constexpr const char *kHalStateProp   = "vendor.audio.fastdolby.hal_state";
 constexpr const char *kResetpropBin   = "/data/adb/ksu/bin/resetprop";
 
@@ -320,10 +322,58 @@ HalState read_hal_state() {
     return hs;
 }
 
+struct DeviceConf {
+    std::string acdb_rel = kDefaultAcdbRel;
+    std::string ll_devpp = "0xac000100";
+    int speaker_channels = 0;
+    bool has_ull = true;
+};
+
+/* Capability config written by customize.sh at install time. */
+DeviceConf load_device_conf() {
+    DeviceConf dc;
+    std::string txt = read_text_file(kDeviceConf);
+    size_t pos = 0;
+    while (pos < txt.size()) {
+        size_t nl = txt.find('\n', pos);
+        if (nl == std::string::npos) nl = txt.size();
+        std::string line = txt.substr(pos, nl - pos);
+        pos = nl + 1;
+        while (!line.empty() && (line.back() == '\r' || line.back() == ' ')) line.pop_back();
+        size_t eq = line.find('=');
+        if (eq == std::string::npos || line[0] == '#') continue;
+        std::string k = line.substr(0, eq), v = line.substr(eq + 1);
+        if (k == "acdb_rel" && !v.empty() && v.find("..") == std::string::npos && v[0] != '/') {
+            dc.acdb_rel = v;
+        } else if (k == "ll_devpp" && v.size() > 2) {
+            dc.ll_devpp = v;
+        } else if (k == "speaker_channels") {
+            dc.speaker_channels = atoi(v.c_str());
+        } else if (k == "has_ull") {
+            dc.has_ull = (v != "0");
+        }
+    }
+    return dc;
+}
+
+DeviceConf g_dc;
+
+void set_prop_if_changed(const char *name, const std::string &val) {
+    if (val.empty() || get_prop_str(name) == val) return;
+    const char *rp = access(kResetpropBin, X_OK) == 0 ? kResetpropBin : "resetprop";
+    std::string cmd = std::string(rp) + " -n " + name + " " + val + " >/dev/null 2>&1";
+    system(cmd.c_str());
+}
+
 bool acdb_matches_module() {
-    if (access(kModAcdbPath, R_OK) != 0) return false;
-    FILE *a = fopen(kModAcdbPath, "rb");
-    FILE *b = fopen(kLiveAcdbPath, "rb");
+    // vendor overlays live under <module>/system/vendor, odm overlays under <module>/odm.
+    std::string mod_rel = (g_dc.acdb_rel.compare(0, 7, "vendor/") == 0) ? "system/" + g_dc.acdb_rel
+                                                                         : g_dc.acdb_rel;
+    std::string mod_path = std::string(kModRoot) + "/" + mod_rel;
+    std::string live_path = "/" + g_dc.acdb_rel;
+    if (access(mod_path.c_str(), R_OK) != 0) return false;
+    FILE *a = fopen(mod_path.c_str(), "rb");
+    FILE *b = fopen(live_path.c_str(), "rb");
     if (!a || !b) {
         if (a) fclose(a);
         if (b) fclose(b);
@@ -780,7 +830,7 @@ std::string json_escape(const std::string &s) {
 }
 
 std::string format_status_json(const DaemonState &st) {
-    char buf[1024];
+    char buf[1536];
     snprintf(buf, sizeof(buf),
              "{\n"
              "  \"phase\": \"%s\",\n"
@@ -788,6 +838,9 @@ std::string format_status_json(const DaemonState &st) {
              "  \"dolby_active\": %s,\n"
              "  \"route\": \"%s\",\n"
              "  \"acdb_ok\": %s,\n"
+             "  \"speaker_channels\": %d,\n"
+             "  \"ll_devpp\": \"%s\",\n"
+             "  \"has_ull\": %s,\n"
              "  \"dms_online\": %s,\n"
              "  \"pal_online\": %s,\n"
              "  \"hal_pid\": %d,\n"
@@ -811,6 +864,9 @@ std::string format_status_json(const DaemonState &st) {
              st.dolby_active ? "true" : "false",
              json_escape(st.route).c_str(),
              st.acdb_ok ? "true" : "false",
+             g_dc.speaker_channels,
+             json_escape(g_dc.ll_devpp).c_str(),
+             g_dc.has_ull ? "true" : "false",
              st.dms_online ? "true" : "false",
              st.pal_online ? "true" : "false",
              st.hal_pid,
@@ -923,6 +979,8 @@ bool sync_stream(AIBinder *pal, int32_t stream_type, bool disable_misound,
 
 void reconcile_tick(DaemonState &st, bool force_resync) {
     st.last_error.clear();
+    g_dc = load_device_conf();
+    set_prop_if_changed(kLlDevppProp, g_dc.ll_devpp);
     st.enabled = is_enabled();
     st.dolby_active = is_dolby_implementer();
     st.route = detect_route_policy_aware();
@@ -994,8 +1052,11 @@ void reconcile_tick(DaemonState &st, bool force_resync) {
     bool enable_failed = false;
     bool ll_active = sync_stream(pal, kPalStreamLowLatency, true, snap, st, force_resync,
                                  st.applied_hash_ll, &total_updated, &enable_failed);
-    bool ull_active = sync_stream(pal, kPalStreamUltraLowLatency, false, snap, st, force_resync,
-                                  st.applied_hash_ull, &total_updated, &enable_failed);
+    bool ull_active = false;
+    if (g_dc.has_ull) {
+        ull_active = sync_stream(pal, kPalStreamUltraLowLatency, false, snap, st, force_resync,
+                                 st.applied_hash_ull, &total_updated, &enable_failed);
+    }
     AIBinder_decStrong(pal);
 
     if (!ll_active && !ull_active) {
@@ -1149,6 +1210,7 @@ std::string compact_json_oneline(const std::string &src) {
 int cmd_status(bool oneline) {
     std::string out = read_text_file(kStatusFile);
     if (out.empty()) {
+        g_dc = load_device_conf();
         DaemonState st;
         st.enabled = is_enabled();
         st.dolby_active = is_dolby_implementer();

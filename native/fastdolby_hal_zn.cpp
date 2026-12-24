@@ -17,11 +17,11 @@
 namespace {
 
 constexpr const char *kTargetExe = "/vendor/bin/hw/audiohalservice.qti";
-constexpr const char *kTargetDevice = "myron";
 constexpr const char *kGslLib = "/vendor/lib64/libar-gsl.so";
 constexpr const char *kAcdbLib = "/vendor/lib64/libar-acdb.so";
 constexpr const char *kRequestProp = "vendor.audio.fastdolby.request";
 constexpr const char *kHalStateProp = "vendor.audio.fastdolby.hal_state";
+constexpr const char *kLlDevppProp = "vendor.audio.fastdolby.ll_devpp";
 
 constexpr uint32_t kKeyStream   = 0xA1000000u;
 constexpr uint32_t kKeyDevice   = 0xA2000000u;
@@ -31,7 +31,7 @@ constexpr uint32_t kKeyVolume   = 0xAC000000u;
 constexpr uint32_t kValPal1     = 0xA100000Eu;
 constexpr uint32_t kValPalUll   = 0xA1000011u;
 constexpr uint32_t kValSpeaker  = 0xA2000001u;
-constexpr uint32_t kValVolDef   = 0xAC000100u;
+constexpr uint32_t kValVolDef   = 0xAC000100u; /* fallback when ll_devpp prop is unset */
 
 constexpr uint32_t kDolbyFastOffset = 0x7F10u;
 
@@ -52,6 +52,19 @@ std::atomic<uint64_t> g_hits{0};
 std::atomic<int> g_hook_ready{0};
 std::atomic<const char *> g_stage{"init"};
 std::atomic<bool> g_watcher_started{false};
+std::atomic<uint32_t> g_ll_devpp{kValVolDef};
+
+void refresh_ll_devpp() {
+    char val[PROP_VALUE_MAX] = {0};
+    if (__system_property_get(kLlDevppProp, val) <= 0) return;
+    char *end = nullptr;
+    unsigned long v = strtoul(val, &end, 0);
+    if (end == val || (v & 0xFF000000ul) != (kKeyVolume & 0xFF000000ul)) return;
+    uint32_t prev = g_ll_devpp.exchange(static_cast<uint32_t>(v), std::memory_order_acq_rel);
+    if (prev != static_cast<uint32_t>(v)) {
+        LOGI("ll_devpp updated: 0x%x -> 0x%lx", prev, v);
+    }
+}
 
 void *find_module_base_maps(const char *exact_path) {
     FILE *fp = fopen("/proc/self/maps", "r");
@@ -91,11 +104,7 @@ bool is_target_process() {
     ssize_t n = readlink("/proc/self/exe", exe, sizeof(exe) - 1);
     if (n <= 0) return false;
     exe[n] = '\0';
-    if (strcmp(exe, kTargetExe) != 0) return false;
-
-    char dev[PROP_VALUE_MAX] = {0};
-    if (__system_property_get("ro.product.device", dev) <= 0) return false;
-    return strcmp(dev, kTargetDevice) == 0;
+    return strcmp(exe, kTargetExe) == 0;
 }
 
 uint32_t selector_from_request(const char *val) {
@@ -146,7 +155,7 @@ bool remap_gkv(const AcdbGraphKeyVector *in, uint32_t selector,
             } else if (key == kKeyInstance && (val == 1u || val == 2u)) {
                 mask |= 4u;
                 inst_idx = i * 2 + 1;
-            } else if (key == kKeyVolume && val == kValVolDef) {
+            } else if (key == kKeyVolume && val == g_ll_devpp.load(std::memory_order_acquire)) {
                 mask |= 8u;
             } else {
                 return false;
@@ -341,6 +350,7 @@ bool try_install_hook() {
 
 void read_prop_cb(void *cookie, const char * /*name*/, const char *value, uint32_t serial) {
     *static_cast<uint32_t *>(cookie) = serial;
+    refresh_ll_devpp();
     uint32_t next = selector_from_request(value);
     uint32_t prev = g_selector.exchange(next, std::memory_order_acq_rel);
     if (next != prev) {
@@ -403,6 +413,7 @@ void on_module_loaded(void * /*self_handle*/, const ZygiskNextAPI *api) {
     __system_property_get(kRequestProp, initial);
     g_selector.store(selector_from_request(initial), std::memory_order_release);
 
+    refresh_ll_devpp();
     g_zn_api.store(api, std::memory_order_release);
     try_install_hook();
     write_hal_state();
