@@ -2,7 +2,7 @@
 
 在 DSP 侧挂入杜比并实时镜像系统或第三方 DAX3 调音，保留游戏 `FAST` / `RAW` 原生低延迟不卡顿，仅作用于外放。
 
-> 当前版本：**v1.2.1** ｜ 作者：**月见里幽瞳 / Gemini** ｜ 适用范围：**高通 AudioReach + 澎湃OS（HyperOS）内置杜比 DAX3 机型，按能力自动检测**（已实机验证：REDMI K90 Pro Max `myron`）
+> 当前版本：**v1.2.2** ｜ 作者：**月见里幽瞳 / Gemini** ｜ 适用范围：**高通 AudioReach + 澎湃OS（HyperOS）内置杜比 DAX3 机型，按能力自动检测**（已实机验证：REDMI K90 Pro Max `myron`）
 
 ---
 
@@ -41,7 +41,7 @@
 ### 前置条件
 - **平台**：高通 AudioReach（`audiohalservice.qti` + `libar-gsl.so` / `libar-acdb.so` / `libar-pal.so`），arm64
 - **系统**：澎湃OS（HyperOS），带原厂杜比 DAX3（`vendor.dolby.dms.IDms/default`）与 `vendor.qti.hardware.pal.IPAL/default`
-- **环境**：KernelSU / Magisk / APatch + **Zygisk Next（Native API 4，`versionCode >= 864`）**（无需特定元模块）
+- **环境**：KernelSU / Magisk / APatch + **Zygisk 实现**（推荐支持 `zn_modules.txt` / Native API 4 的 **Zygisk Next** / **NyaZygisk** / **KriZygisk**，或普通 Zygisk 搭配 **ZNNext**；v1.2.2 起其他 Zygisk 实现会给出警告但允许安装测试）（无需特定元模块）
 - **系统设置**：声音设置中需开启**杜比全景声**（关闭时模块会自动退避至 `dolby_inactive`）
 
 ### 暂不支持
@@ -69,11 +69,11 @@
 
 ## 安装与使用
 
-1. 前往 [Releases](../../releases) 下载 `GameSpeakerDolby-v1.2.1-ksu.zip`。
+1. 前往 [Releases](../../releases) 下载 `GameSpeakerDolby-v1.2.2-ksu.zip`。
 2. 在 KernelSU / Magisk 中刷入（或通过 `adb` 安装）：
    ```sh
-   adb push GameSpeakerDolby-v1.2.1-ksu.zip /sdcard/Download/
-   adb shell su -c "/data/adb/ksu/bin/ksud module install /sdcard/Download/GameSpeakerDolby-v1.2.1-ksu.zip"
+   adb push GameSpeakerDolby-v1.2.2-ksu.zip /sdcard/Download/
+   adb shell su -c "/data/adb/ksu/bin/ksud module install /sdcard/Download/GameSpeakerDolby-v1.2.2-ksu.zip"
    ```
 3. 确认刷入日志末尾显示 `[完成] 全部能力检测通过（N 声道外放），请重启设备生效！` 后**重启设备**。
 4. 重启后可在 KernelSU 模块列表中点击 **WebUI** 查看实时状态，或点击 **Action** 按钮快捷切换启停。
@@ -114,7 +114,7 @@ su -c "/data/adb/modules/GameSpeakerDolby/bin/acdb_fast_patcher check /odm/etc/a
 powershell -NoProfile -ExecutionPolicy Bypass -File .\build.ps1
 ```
 
-构建产物：`dist/GameSpeakerDolby-v1.2.1-ksu.zip`
+构建产物：`dist/GameSpeakerDolby-v1.2.2-ksu.zip`
 
 离线校验 ACDB 补丁（需自行从设备提取 `refs/Mi_acdb_cal.acdb.stock` 与参考 `refs/Mi_acdb_cal.acdb.myron_ref`；`patcher_host.exe` 可用 zig 以 `-target x86_64-windows-gnu` 编译同一份源码）：
 

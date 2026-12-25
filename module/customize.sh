@@ -45,30 +45,114 @@ esac
 
 ui_print "- 当前设备：${MODEL:-未知}（${DEV:-未知}），采用按能力自动检测（不限制机型）"
 
-# 2. Zygisk Next 与 resetprop 检查
-ZN_DIR=/data/adb/modules/zygisksu
-ZN_UPD=/data/adb/modules_update/zygisksu
-[ ! -e "$ZN_DIR/disable" ] && [ ! -e "$ZN_DIR/remove" ] &&
-    [ ! -e "$ZN_UPD/disable" ] && [ ! -e "$ZN_UPD/remove" ] ||
-    abort "安装失败：检测到 Zygisk Next 已被禁用或标记卸载。请先启用 Zygisk Next（Native API 4）后重试。"
+# 2. Zygisk 实现与 resetprop 检查（方案 B：兼容所有 Zygisk 实现，无法确认 zn_modules.txt 支持时警告放行）
+ZN_LOADER=""
+ZYGISK_FOUND=""
+ZN_OLD=0
+Z_SEEN="
+"
+for ZBASE in /data/adb/modules_update /data/adb/modules; do
+    [ -d "$ZBASE" ] || continue
+    for ZD in "$ZBASE"/*; do
+        [ -d "$ZD" ] || continue
+        ZID="${ZD##*/}"
+        [ "$ZID" = "GameSpeakerDolby" ] && continue
+        case "$Z_SEEN" in *"
+${ZID}
+"*) continue ;; esac
+        Z_SEEN="${Z_SEEN}${ZID}
+"
+        [ -e "$ZD/disable" ] || [ -e "$ZD/remove" ] && continue
+        [ -e "/data/adb/modules/$ZID/disable" ] || [ -e "/data/adb/modules/$ZID/remove" ] && continue
 
-ZN_PROP="$ZN_DIR/module.prop"
-[ -r "$ZN_UPD/module.prop" ] && ZN_PROP="$ZN_UPD/module.prop"
-[ -r "$ZN_PROP" ] ||
-    abort "安装失败：未检测到 Zygisk Next 模块。请先安装 Zygisk Next（要求 Native API 4，versionCode >= 864）。"
-ZN_VC=$(sed -n 's/^versionCode=//p' "$ZN_PROP" 2>/dev/null | head -n 1)
-case "$ZN_VC" in
-    ''|*[!0-9]*)
-        abort "安装失败：无法读取 Zygisk Next 的版本号（versionCode），请确认 Zygisk Next 安装完整。"
-        ;;
-esac
-[ "$ZN_VC" -ge 864 ] ||
-    abort "安装失败：Zygisk Next 版本过低（当前 versionCode=$ZN_VC），本模块需要 Native API 4（versionCode >= 864）。"
+        ZPROP="$ZD/module.prop"
+        [ -r "$ZPROP" ] || continue
+        ZNAME=$(sed -n 's/^name=//p' "$ZPROP" 2>/dev/null | head -n 1)
+        ZDESC=$(sed -n 's/^description=//p' "$ZPROP" 2>/dev/null | head -n 1)
+        [ -z "$ZNAME" ] && ZNAME="$ZID"
+        ZMETA="${ZID}|${ZNAME}|${ZDESC}"
+
+        # 跳过常见的 Zygisk 使用方/隐藏类模块，避免误判为加载器
+        case "${ZID}|${ZNAME}" in
+            *[Ll][Ss][Pp]osed*|*[Ss]hamiko*|*[Tt]ricky*|*[Pp]lay[Ii]ntegrity*|*[Hh][Mm][Aa]*) continue ;;
+        esac
+
+        # 仅扫描名称/描述提及 zygisk 或 zn 的模块，避免全盘 grep
+        case "$ZMETA" in
+            *[Zz]ygisk*|*[Zz][Nn][Nn]ext*|*[Zz][Nn]_[Mm]odules*|*ZN*|*zn-*) ;;
+            *) continue ;;
+        esac
+
+        if [ "$ZID" = "zygisksu" ]; then
+            ZVC=$(sed -n 's/^versionCode=//p' "$ZPROP" 2>/dev/null | head -n 1)
+            case "$ZVC" in
+                ''|*[!0-9]*)
+                    [ -z "$ZYGISK_FOUND" ] && ZYGISK_FOUND="Zygisk Next (versionCode=?)"
+                    ;;
+                *)
+                    if [ "$ZVC" -ge 864 ]; then
+                        ZN_LOADER="Zygisk Next (versionCode=$ZVC)"
+                        break 2
+                    else
+                        [ -z "$ZYGISK_FOUND" ] && ZYGISK_FOUND="Zygisk Next (versionCode=$ZVC)"
+                        ZN_OLD=1
+                    fi
+                    ;;
+            esac
+            continue
+        fi
+
+        case "${ZID}|${ZNAME}" in
+            *[Nn]ya[Zz]ygisk*|*[Kk]ri[Zz]ygisk*|*[Zz][Nn][Nn]ext*|*[Zz]ygisk[Nn]ext*)
+                ZN_LOADER="${ZNAME} (${ZID})"
+                break 2
+                ;;
+        esac
+
+        if find "$ZD" -maxdepth 3 -type f -exec grep -a -l 'zn_modules\.txt' {} + 2>/dev/null | grep -q .; then
+            ZN_LOADER="${ZNAME} (${ZID})"
+            break 2
+        fi
+
+        case "${ZID}|${ZNAME}" in
+            *[Rr]e[Zz]ygisk*|*[Nn]eo[Zz]ygisk*|*[Zz]ygisk*)
+                [ -z "$ZYGISK_FOUND" ] && ZYGISK_FOUND="${ZNAME} (${ZID})"
+                ;;
+        esac
+    done
+done
+
+# 若未通过模块目录匹配到，再检查 Magisk 内置 Zygisk 与运行中的 Zygisk 进程
+if [ -z "$ZN_LOADER" ] && [ -z "$ZYGISK_FOUND" ]; then
+    if command -v magisk >/dev/null 2>&1; then
+        if magisk --sqlite "SELECT value FROM settings WHERE key='zygisk'" 2>/dev/null | grep -q 'value=1'; then
+            ZYGISK_FOUND="Magisk 内置 Zygisk"
+        fi
+    fi
+fi
+if [ -z "$ZN_LOADER" ] && [ -z "$ZYGISK_FOUND" ]; then
+    if ps -A 2>/dev/null | grep -qiE 'zygiskd|zn-daemon|nyazygisk|rezygisk'; then
+        ZYGISK_FOUND="运行中的 Zygisk 进程"
+    fi
+fi
+
+if [ -z "$ZN_LOADER" ] && [ -z "$ZYGISK_FOUND" ]; then
+    abort "安装失败：未检测到任何 Zygisk 实现。本模块需要 Zygisk 环境（推荐支持 zn_modules.txt / Native API 4 的 Zygisk Next、NyaZygisk、KriZygisk，或普通 Zygisk + ZNNext）。"
+fi
 
 if [ ! -x /data/adb/ksu/bin/resetprop ] && [ ! -x /data/adb/ap/bin/resetprop ] && ! command -v resetprop >/dev/null 2>&1; then
     abort "安装失败：未找到 resetprop 命令（用于动态控制 vendor.audio.fastdolby.* 属性）。"
 fi
-ui_print "- 基础环境：arm64，Zygisk Next versionCode=$ZN_VC，resetprop 可用"
+
+if [ -n "$ZN_LOADER" ]; then
+    ui_print "- 基础环境：arm64，原生注入加载器=${ZN_LOADER}，resetprop 可用"
+elif [ "$ZN_OLD" = "1" ]; then
+    ui_print "! 警告：检测到 ${ZYGISK_FOUND}，版本低于 864，Native API 4 可能不兼容（已按方案 B 继续安装）。"
+    ui_print "! 提示：若重启后 WebUI 显示 HAL Hook 未挂载，请升级 Zygisk Next（>= 864）或改用 NyaZygisk / KriZygisk。"
+else
+    ui_print "! 警告：检测到 ${ZYGISK_FOUND}，但未能确认其支持底层原生进程注入（zn_modules.txt / Native API 4），已继续安装。"
+    ui_print "! 提示：普通 Zygisk（ReZygisk / NeoZygisk / Magisk 内置）若无 ZNNext 加载器，重启后 HAL Hook 将无法挂载。"
+fi
 
 # 公共解析与兼容性诊断辅助函数
 kv_from() { printf '%s\n' "$1" | sed -n "s/^$2=//p" | head -n 1; }
@@ -163,11 +247,12 @@ print_compat_diag() {
     D_REASON="$1"
     ui_print "!"
     ui_print "! 安装条件未满足，正在收集小米骁龙设备兼容性诊断信息（不含隐私数据）..."
-    ui_print "========== GameSpeakerDolby 兼容性诊断 (v1.2.1) =========="
+    ui_print "========== GameSpeakerDolby 兼容性诊断 (v1.2.2) =========="
     ui_print "失败原因：${D_REASON}"
     OS_STR="${MIOS:-${MIUI:-未知}}"
     ui_print "设备：${MODEL:-未知} (${DEV:-未知}) | 品牌：${BRAND:-未知} | 系统：${OS_STR} (${INC_VER:-未知}) / Android ${AND_VER:-?} (SDK ${AND_SDK:-?})"
     ui_print "平台：soc=${SOC_MOD:-?} plat=${PLAT:-?} hw=${HW:-?} mfr=${SOC_MFR:-?}"
+    ui_print "Zygisk：loader=${ZN_LOADER:-无} / detected=${ZYGISK_FOUND:-无}"
 
     # 音频 HAL 二进制及位数
     HAL_INFO=""
