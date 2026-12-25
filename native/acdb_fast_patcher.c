@@ -439,6 +439,7 @@ static int parse_sgit(const Buf *sgit, SgitEntry **out, size_t *out_n) {
     size_t pos = 4;
     for (uint32_t i = 0; i < n; i++) {
         if (pos + 12 > sgit->len) {
+            for (uint32_t j = 0; j < i; j++) free(arr[j].payload);
             free(arr);
             return -1;
         }
@@ -447,6 +448,7 @@ static int parse_sgit(const Buf *sgit, SgitEntry **out, size_t *out_n) {
         uint32_t sz = rd32(sgit->data, pos + 8);
         pos += 12;
         if (pos + (size_t)sz > sgit->len) {
+            for (uint32_t j = 0; j < i; j++) free(arr[j].payload);
             free(arr);
             return -1;
         }
@@ -602,6 +604,7 @@ typedef struct {
     uint32_t dolby_sgid;
     uint32_t dolby_iid;
     uint32_t devpp_val;
+    uint32_t cal_off;
 } DolbyTemplate;
 
 typedef struct {
@@ -858,6 +861,7 @@ static int discover_speaker_dolby_template(const Buf *gkvt, const Buf *gkvl,
                     uint32_t dev = rd32(gkvl->data, o + 4);
                     uint32_t vol = rd32(gkvl->data, o + 12);
                     uint32_t goff = rd32(gkvl->data, o + 16);
+                    uint32_t coff = rd32(gkvl->data, o + 20);
                     if (dev != VAL_SPEAKER_DEV) continue;
                     if (prefs[p] != 0u && stream != prefs[p]) continue;
                     uint32_t sgid = 0, iid = 0;
@@ -871,6 +875,7 @@ static int discover_speaker_dolby_template(const Buf *gkvt, const Buf *gkvl,
                             out->dolby_sgid = sgid;
                             out->dolby_iid = iid;
                             out->devpp_val = vol;
+                            out->cal_off = coff;
                             return 0;
                         }
                     }
@@ -941,8 +946,30 @@ static int discover_post_dolby_mfc(const Buf *cslu, const Buf *cdlu,
                                    MfcInfo *out) {
     memset(out, 0, sizeof(*out));
 
-    /* Tier 1a: exact connection inside POOL to a MID_MFC inside dt->dolby_sgid */
+    /* Tier 1a: connection inside template speaker graph's cal block for dt->dolby_sgid */
     int d_idx = find_sgit_entry(sgits, n_sgits, dt->dolby_sgid);
+    if (dt->cal_off != 0 && d_idx >= 0) {
+        const uint8_t *blk = NULL;
+        uint32_t bsz = 0;
+        if (find_cal_subgraph_block(pool, dt->cal_off, dt->dolby_sgid, &blk, &bsz) == 0) {
+            for (size_t off = 0; off + 16 <= (size_t)bsz; off += 4) {
+                if (rd32(blk, off) == dt->dolby_iid &&
+                    rd32(blk, off + 4) == 1u &&
+                    rd32(blk, off + 12) == 2u) {
+                    uint32_t cand_iid = rd32(blk, off + 8);
+                    uint32_t cand_sgid = 0;
+                    if (find_sgid_by_mid_iid(&sgits[d_idx], 1, MID_MFC, cand_iid, &cand_sgid)) {
+                        if (try_load_mfc_candidate(cslu, cdlu, cdde, cddo, pool,
+                                                   cand_sgid, cand_iid, 0, out)) {
+                            return 0;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /* Tier 1b: fallback connection scan inside POOL to a MID_MFC inside dt->dolby_sgid */
     for (size_t off = 0; off + 16 <= pool->len; off += 4) {
         if (rd32(pool->data, off) == dt->dolby_iid &&
             rd32(pool->data, off + 4) == 1u &&
@@ -957,7 +984,7 @@ static int discover_post_dolby_mfc(const Buf *cslu, const Buf *cdlu,
             }
         }
     }
-    /* Tier 1b: exact connection inside POOL to any MID_MFC in SGIT */
+    /* Tier 1c: exact connection inside POOL to any MID_MFC in SGIT */
     for (size_t off = 0; off + 16 <= pool->len; off += 4) {
         if (rd32(pool->data, off) == dt->dolby_iid &&
             rd32(pool->data, off + 4) == 1u &&
@@ -1352,6 +1379,44 @@ static void free_analysis(Analysis *an) {
     memset(an, 0, sizeof(*an));
 }
 
+static int ll_graph_is_patchable(const Buf *pool, const Buf *sclu, const Buf *scdo,
+                                 const Gkvl4Entry *e, uint32_t *out_pp_sg) {
+    uint32_t src_sg = 0, hub_sg = 0, pp_sg = 0, dev_sg = 0;
+    if (parse_stock_chain(pool, e->graph_off, &src_sg, &hub_sg, &pp_sg, &dev_sg) != 0) return 0;
+    uint32_t a = 0, b = 0, c = 0, d = 0;
+    if (find_scdo_block(sclu, scdo, pool, dev_sg, pp_sg, &a, &b, &c, &d) != 0 ||
+        find_scdo_block(sclu, scdo, pool, pp_sg, hub_sg, &a, &b, &c, &d) != 0) {
+        return 0;
+    }
+    const uint8_t *blk = NULL;
+    uint32_t sz = 0;
+    if (find_cal_subgraph_block(pool, e->cal_off, src_sg, &blk, &sz) != 0 ||
+        find_cal_subgraph_block(pool, e->cal_off, hub_sg, &blk, &sz) != 0 ||
+        find_cal_subgraph_block(pool, e->cal_off, dev_sg, &blk, &sz) != 0) {
+        return 0;
+    }
+    if (out_pp_sg) *out_pp_sg = pp_sg;
+    return 1;
+}
+
+static int ull_graph_is_patchable(const Buf *pool, const Buf *sclu, const Buf *scdo,
+                                  const Gkvl3Entry *e) {
+    uint32_t src_sg = 0, pp_sg = 0, dev_sg = 0;
+    if (parse_stock_ull_chain(pool, e->graph_off, &src_sg, &pp_sg, &dev_sg) != 0) return 0;
+    uint32_t a = 0, b = 0, c = 0, d = 0;
+    if (find_scdo_block(sclu, scdo, pool, dev_sg, pp_sg, &a, &b, &c, &d) != 0 ||
+        find_scdo_block(sclu, scdo, pool, pp_sg, src_sg, &a, &b, &c, &d) != 0) {
+        return 0;
+    }
+    const uint8_t *blk = NULL;
+    uint32_t sz = 0;
+    if (find_cal_subgraph_block(pool, e->cal_off, src_sg, &blk, &sz) != 0 ||
+        find_cal_subgraph_block(pool, e->cal_off, dev_sg, &blk, &sz) != 0) {
+        return 0;
+    }
+    return 1;
+}
+
 /* Discover all speaker capabilities from the ACDB. Returns 0 only when every
  * capability needed for patching was found; partial info is kept for inspect. */
 static int analyze_acdb(Acdb *a, Analysis *an) {
@@ -1370,6 +1435,8 @@ static int analyze_acdb(Acdb *a, Analysis *an) {
     Chunk *cdlu = acdb_find(a, "CDLU");
     Chunk *cdde = acdb_find(a, "CDDE");
     Chunk *cddo = acdb_find(a, "CDDO");
+    Chunk *sclu = acdb_find(a, "SCLU");
+    Chunk *scdo = acdb_find(a, "SCDO");
     Chunk *sgit = acdb_find(a, "SGIT");
     Chunk *pool = acdb_find(a, "POOL");
 
@@ -1407,15 +1474,31 @@ static int analyze_acdb(Acdb *a, Analysis *an) {
         snprintf(an->err, sizeof(an->err), "bad_speaker_ll_group");
         return -1;
     }
+    /* Filter LL/ULL stock masks with full topology/SCDO/cal checks so inspect, patch, and check agree. */
+    for (int g = 0; g < 2; g++) {
+        if ((an->ll_stock_mask & (1 << g)) == 0) continue;
+        uint32_t pp = 0;
+        if (!ll_graph_is_patchable(&pool->body, &sclu->body, &scdo->body, &an->stock[g], &pp)) {
+            an->ll_stock_mask &= ~(1 << g);
+            an->ll_fast_mask &= ~(1 << g);
+        } else if (g == 0) {
+            an->ll_pp_sg = pp;
+        }
+    }
+    if ((an->ll_stock_mask & 1) == 0) {
+        snprintf(an->err, sizeof(an->err), "unsupported_ll_topology");
+        return -1;
+    }
     an->ll_loaded = 1;
+
     check_and_load_3key(a, an->sgits, an->n_sgits, &an->gkvt3_ptr_off, &an->gkvl3_arr,
                         &an->n_gkvl3, &an->ull_stock_mask, &an->ull_fast_mask,
                         &an->stock_ull[0], &an->stock_ull[1]);
-
-    {
-        uint32_t s = 0, h = 0, p = 0, d = 0;
-        if (parse_stock_chain(&pool->body, an->stock[0].graph_off, &s, &h, &p, &d) == 0) {
-            an->ll_pp_sg = p;
+    for (int g = 0; g < 2; g++) {
+        if ((an->ull_stock_mask & (1 << g)) == 0) continue;
+        if (!ull_graph_is_patchable(&pool->body, &sclu->body, &scdo->body, &an->stock_ull[g])) {
+            an->ull_stock_mask &= ~(1 << g);
+            an->ull_fast_mask &= ~(1 << g);
         }
     }
 
@@ -1562,7 +1645,23 @@ static int patch_acdb(Acdb *a, int *already_patched) {
             }
         }
     }
+    if (tmlu->body.len < 4 || sclu->body.len < 4 || cslu->body.len < 4) {
+        fprintf(stderr, "acdb_fast_patcher: truncated TMLU/SCLU/CSLU chunk\n");
+        free_param_blobs(dolby, n_dolby);
+        free(used_sgid.data);
+        free(used_iid.data);
+        free_analysis(&an);
+        return -1;
+    }
     uint32_t n_tmlu_orig = rd32(tmlu->body.data, 0);
+    if (4u + (size_t)n_tmlu_orig * 12u > tmlu->body.len) {
+        fprintf(stderr, "acdb_fast_patcher: malformed TMLU chunk\n");
+        free_param_blobs(dolby, n_dolby);
+        free(used_sgid.data);
+        free(used_iid.data);
+        free_analysis(&an);
+        return -1;
+    }
     TmluEntry *tmlu_arr = (TmluEntry *)calloc(n_tmlu_orig + 16, sizeof(TmluEntry));
     if (!tmlu_arr) die_oom();
     for (uint32_t i = 0; i < n_tmlu_orig; i++) {
@@ -1574,6 +1673,15 @@ static int patch_acdb(Acdb *a, int *already_patched) {
     size_t n_tmlu = n_tmlu_orig;
 
     uint32_t n_sclu_orig = rd32(sclu->body.data, 0);
+    if (4u + (size_t)n_sclu_orig * 16u > sclu->body.len) {
+        fprintf(stderr, "acdb_fast_patcher: malformed SCLU chunk\n");
+        free_param_blobs(dolby, n_dolby);
+        free(used_sgid.data);
+        free(used_iid.data);
+        free(tmlu_arr);
+        free_analysis(&an);
+        return -1;
+    }
     ScluEntry *sclu_arr = (ScluEntry *)calloc(n_sclu_orig + 16, sizeof(ScluEntry));
     if (!sclu_arr) die_oom();
     for (uint32_t i = 0; i < n_sclu_orig; i++) {
@@ -1948,7 +2056,7 @@ int main(int argc, char **argv) {
         uint8_t *raw = NULL;
         size_t len = 0;
         if (load_acdb(argv[2], &a, &raw, &len) != 0) {
-            if (strcmp(argv[1], "inspect") == 0) printf("acdb_valid=0\nstate=invalid\n");
+            if (strcmp(argv[1], "inspect") == 0) printf("acdb_valid=0\nstate=invalid\nerror=invalid\n");
             return 2;
         }
         free(raw);

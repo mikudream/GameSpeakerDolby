@@ -1,6 +1,6 @@
 id=GameSpeakerDolby
 name=游戏外放杜比
-version=1.1
-versionCode=110
+version=1.2
+versionCode=120
 author=月见里幽瞳 / Gemini
 description=在 DSP 侧挂入杜比并实时镜像系统或第三方 DAX3 调音，保留游戏 FAST/RAW 原生低延迟不卡顿，仅作用于外放。

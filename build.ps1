@@ -9,7 +9,7 @@ $ReadElf = Join-Path $NdkBin 'llvm-readelf.exe'
 $BuildTmp = Join-Path $Root 'build\tmp'
 $ModDir = Join-Path $Root 'module'
 $DistDir = Join-Path $Root 'dist'
-$ZipPath = Join-Path $DistDir 'GameSpeakerDolby-v1.1-ksu.zip'
+$ZipPath = Join-Path $DistDir 'GameSpeakerDolby-v1.2-ksu.zip'
 
 New-Item -ItemType Directory -Force -Path $BuildTmp | Out-Null
 New-Item -ItemType Directory -Force -Path (Join-Path $ModDir 'bin') | Out-Null

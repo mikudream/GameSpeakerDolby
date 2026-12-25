@@ -22,6 +22,7 @@ constexpr const char *kAcdbLib = "/vendor/lib64/libar-acdb.so";
 constexpr const char *kRequestProp = "vendor.audio.fastdolby.request";
 constexpr const char *kHalStateProp = "vendor.audio.fastdolby.hal_state";
 constexpr const char *kLlDevppProp = "vendor.audio.fastdolby.ll_devpp";
+constexpr const char *kHasUllProp = "vendor.audio.fastdolby.has_ull";
 
 constexpr uint32_t kKeyStream   = 0xA1000000u;
 constexpr uint32_t kKeyDevice   = 0xA2000000u;
@@ -53,6 +54,8 @@ std::atomic<int> g_hook_ready{0};
 std::atomic<const char *> g_stage{"init"};
 std::atomic<bool> g_watcher_started{false};
 std::atomic<uint32_t> g_ll_devpp{kValVolDef};
+std::atomic<int> g_has_ull{1};
+std::atomic<uint32_t> g_fallback_logs{0};
 
 void refresh_ll_devpp() {
     char val[PROP_VALUE_MAX] = {0};
@@ -63,6 +66,18 @@ void refresh_ll_devpp() {
     uint32_t prev = g_ll_devpp.exchange(static_cast<uint32_t>(v), std::memory_order_acq_rel);
     if (prev != static_cast<uint32_t>(v)) {
         LOGI("ll_devpp updated: 0x%x -> 0x%lx", prev, v);
+    }
+}
+
+void refresh_config_props() {
+    refresh_ll_devpp();
+    char ull[PROP_VALUE_MAX] = {0};
+    if (__system_property_get(kHasUllProp, ull) > 0) {
+        int next = (strcmp(ull, "0") == 0) ? 0 : 1;
+        int prev = g_has_ull.exchange(next, std::memory_order_acq_rel);
+        if (prev != next) {
+            LOGI("has_ull updated: %d -> %d", prev, next);
+        }
     }
 }
 
@@ -170,6 +185,7 @@ bool remap_gkv(const AcdbGraphKeyVector *in, uint32_t selector,
     }
 
     if (in->num_keys == 3) {
+        if (g_has_ull.load(std::memory_order_acquire) == 0) return false;
         uint32_t mask = 0;
         int inst_idx = -1;
         memcpy(out_kv, in->kv_pairs, 6 * sizeof(uint32_t));
@@ -199,6 +215,21 @@ bool remap_gkv(const AcdbGraphKeyVector *in, uint32_t selector,
     return false;
 }
 
+int call_remapped_or_fallback(AcdbIoctlFn orig, uint32_t cmd,
+                              const void *remapped_req, const void *orig_req,
+                              uint32_t req_sz, void *rsp, uint32_t rsp_sz) {
+    int rc = orig(cmd, remapped_req, req_sz, rsp, rsp_sz);
+    if (rc == 0) {
+        record_hit();
+        return 0;
+    }
+    uint32_t n = g_fallback_logs.fetch_add(1, std::memory_order_relaxed);
+    if (n < 8) {
+        LOGW("remapped acdb_ioctl cmd=0x%x failed (rc=%d), falling back to stock GKV", cmd, rc);
+    }
+    return orig(cmd, orig_req, req_sz, rsp, rsp_sz);
+}
+
 int hook_acdb_ioctl(uint32_t cmd, const void *req, uint32_t req_sz,
                     void *rsp, uint32_t rsp_sz) {
     AcdbIoctlFn orig = g_orig_acdb_ioctl.load(std::memory_order_acquire);
@@ -221,8 +252,7 @@ int hook_acdb_ioctl(uint32_t cmd, const void *req, uint32_t req_sz,
                 AcdbGraphKeyVector copy{};
                 memcpy(&copy, req, sizeof(copy));
                 if (remap_gkv(&copy, sel, remapped_kv, &remapped_vec)) {
-                    record_hit();
-                    return orig(cmd, &remapped_vec, sizeof(remapped_vec), rsp, rsp_sz);
+                    return call_remapped_or_fallback(orig, cmd, &remapped_vec, req, req_sz, rsp, rsp_sz);
                 }
             }
             break;
@@ -235,8 +265,7 @@ int hook_acdb_ioctl(uint32_t cmd, const void *req, uint32_t req_sz,
                 memcpy(&copy, buf + 12, sizeof(copy));
                 if (remap_gkv(&copy, sel, remapped_kv, &remapped_vec)) {
                     memcpy(buf + 12, &remapped_vec, sizeof(remapped_vec));
-                    record_hit();
-                    return orig(cmd, buf, sizeof(buf), rsp, rsp_sz);
+                    return call_remapped_or_fallback(orig, cmd, buf, req, req_sz, rsp, rsp_sz);
                 }
             }
             break;
@@ -253,8 +282,7 @@ int hook_acdb_ioctl(uint32_t cmd, const void *req, uint32_t req_sz,
                 memcpy(&copy, buf, sizeof(copy));
                 if (remap_gkv(&copy, sel, remapped_kv, &remapped_vec)) {
                     memcpy(buf, &remapped_vec, sizeof(remapped_vec));
-                    record_hit();
-                    return orig(cmd, buf, req_sz, rsp, rsp_sz);
+                    return call_remapped_or_fallback(orig, cmd, buf, req, req_sz, rsp, rsp_sz);
                 }
             }
             break;
@@ -268,8 +296,7 @@ int hook_acdb_ioctl(uint32_t cmd, const void *req, uint32_t req_sz,
                     memcpy(&copy, ptr, sizeof(copy));
                     if (remap_gkv(&copy, sel, remapped_kv, &remapped_vec)) {
                         const AcdbGraphKeyVector *new_ptr = &remapped_vec;
-                        record_hit();
-                        return orig(cmd, &new_ptr, sizeof(new_ptr), rsp, rsp_sz);
+                        return call_remapped_or_fallback(orig, cmd, &new_ptr, req, req_sz, rsp, rsp_sz);
                     }
                 }
             }
@@ -321,6 +348,7 @@ bool try_install_hook() {
     /* Set original trampoline target before installing the PLT hook. */
     g_orig_acdb_ioctl.store(reinterpret_cast<AcdbIoctlFn>(orig_sym), std::memory_order_release);
 
+    refresh_config_props();
     char initial[PROP_VALUE_MAX] = {0};
     __system_property_get(kRequestProp, initial);
     g_selector.store(selector_from_request(initial), std::memory_order_release);
@@ -350,7 +378,7 @@ bool try_install_hook() {
 
 void read_prop_cb(void *cookie, const char * /*name*/, const char *value, uint32_t serial) {
     *static_cast<uint32_t *>(cookie) = serial;
-    refresh_ll_devpp();
+    refresh_config_props();
     uint32_t next = selector_from_request(value);
     uint32_t prev = g_selector.exchange(next, std::memory_order_acq_rel);
     if (next != prev) {
@@ -409,11 +437,12 @@ void on_module_loaded(void * /*self_handle*/, const ZygiskNextAPI *api) {
         !api->freeSymbolResolver || !api->symbolLookup) return;
     if (!is_target_process()) return;
 
+    refresh_config_props();
     char initial[PROP_VALUE_MAX] = {0};
     __system_property_get(kRequestProp, initial);
     g_selector.store(selector_from_request(initial), std::memory_order_release);
 
-    refresh_ll_devpp();
+    refresh_config_props();
     g_zn_api.store(api, std::memory_order_release);
     try_install_hook();
     write_hal_state();

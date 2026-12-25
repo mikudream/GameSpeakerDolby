@@ -58,8 +58,10 @@ constexpr const char *kDeviceConf     = "/data/adb/GameSpeakerDolby/device.conf"
 constexpr const char *kDefaultAcdbRel = "odm/etc/acdbdata/Mi/Mi_acdb_cal.acdb";
 constexpr const char *kRequestProp    = "vendor.audio.fastdolby.request";
 constexpr const char *kLlDevppProp    = "vendor.audio.fastdolby.ll_devpp";
+constexpr const char *kHasUllProp     = "vendor.audio.fastdolby.has_ull";
 constexpr const char *kHalStateProp   = "vendor.audio.fastdolby.hal_state";
 constexpr const char *kResetpropBin   = "/data/adb/ksu/bin/resetprop";
+constexpr const char *kApResetpropBin = "/data/adb/ap/bin/resetprop";
 
 constexpr const char *kDmsService     = "vendor.dolby.dms.IDms/default";
 constexpr const char *kDmsDesc        = "vendor.dolby.dms.IDms";
@@ -208,7 +210,16 @@ AIBinder *get_service_binder(const char *instance, const char *descriptor) {
     if (!check_svc) return nullptr;
     AIBinder *binder = check_svc(instance);
     if (!binder) return nullptr;
-    AIBinder_Class *cls = AIBinder_Class_define(descriptor, dummy_on_create, dummy_on_destroy, dummy_on_transact);
+    // Cache AIBinder_Class per descriptor; NDK has no destroy API and define leaks on repeat calls.
+    static std::map<std::string, AIBinder_Class *> class_cache;
+    AIBinder_Class *cls = nullptr;
+    auto it = class_cache.find(descriptor);
+    if (it != class_cache.end()) {
+        cls = it->second;
+    } else {
+        cls = AIBinder_Class_define(descriptor, dummy_on_create, dummy_on_destroy, dummy_on_transact);
+        if (cls) class_cache.emplace(descriptor, cls);
+    }
     if (!cls || !AIBinder_associateClass(binder, cls)) {
         AIBinder_decStrong(binder);
         return nullptr;
@@ -281,22 +292,63 @@ std::string get_prop_str(const char *name) {
     return val;
 }
 
-bool set_request_prop(const char *val) {
-    if (get_prop_str(kRequestProp) == val) return true;
-    std::string cmd;
-    if (access(kResetpropBin, X_OK) == 0) {
-        cmd = std::string(kResetpropBin) + " -n " + kRequestProp + " " + val + " >/dev/null 2>&1";
-    } else {
-        cmd = std::string("resetprop -n ") + kRequestProp + " " + val + " >/dev/null 2>&1";
+bool is_safe_prop_val(const std::string &v) {
+    if (v.empty() || v.size() > 64) return false;
+    for (char c : v) {
+        bool ok = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') ||
+                  (c >= 'A' && c <= 'Z') || c == '_' || c == '.' || c == '-';
+        if (!ok) return false;
     }
+    return true;
+}
+
+bool is_valid_devpp(const std::string &v) {
+    if (v.size() != 10) return false;
+    if (v[0] != '0' || (v[1] != 'x' && v[1] != 'X')) return false;
+    if ((v[2] != 'a' && v[2] != 'A') || (v[3] != 'c' && v[3] != 'C')) return false;
+    for (size_t i = 4; i < 10; i++) {
+        char c = v[i];
+        bool hex = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F');
+        if (!hex) return false;
+    }
+    return true;
+}
+
+const char *find_resetprop() {
+    if (access(kResetpropBin, X_OK) == 0) return kResetpropBin;
+    if (access(kApResetpropBin, X_OK) == 0) return kApResetpropBin;
+    return "resetprop";
+}
+
+bool set_prop_safe(const char *name, const std::string &val) {
+    if (!is_safe_prop_val(val)) return false;
+    if (get_prop_str(name) == val) return true;
+    std::string cmd = std::string(find_resetprop()) + " -n " + name + " " + val + " >/dev/null 2>&1";
     system(cmd.c_str());
-    return get_prop_str(kRequestProp) == val;
+    return get_prop_str(name) == val;
+}
+
+bool set_request_prop(const char *val) {
+    return set_prop_safe(kRequestProp, val ? val : "");
 }
 
 int get_hal_pid() {
+    static int cached_pid = 0;
+    if (cached_pid > 1) {
+        char path[64], exe[128] = {0};
+        snprintf(path, sizeof(path), "/proc/%d/exe", cached_pid);
+        ssize_t n = readlink(path, exe, sizeof(exe) - 1);
+        if (n > 0) {
+            exe[n] = '\0';
+            if (strcmp(exe, "/vendor/bin/hw/audiohalservice.qti") == 0) {
+                return cached_pid;
+            }
+        }
+        cached_pid = 0;
+    }
     std::string s = run_cmd_line("pidof audiohalservice.qti 2>/dev/null");
-    if (s.empty()) return 0;
-    return atoi(s.c_str());
+    cached_pid = s.empty() ? 0 : atoi(s.c_str());
+    return cached_pid;
 }
 
 struct HalState {
@@ -324,6 +376,7 @@ HalState read_hal_state() {
 
 struct DeviceConf {
     std::string acdb_rel = kDefaultAcdbRel;
+    std::string acdb_mod = "acdb/patched.acdb";
     std::string ll_devpp = "0xac000100";
     int speaker_channels = 0;
     bool has_ull = true;
@@ -345,7 +398,9 @@ DeviceConf load_device_conf() {
         std::string k = line.substr(0, eq), v = line.substr(eq + 1);
         if (k == "acdb_rel" && !v.empty() && v.find("..") == std::string::npos && v[0] != '/') {
             dc.acdb_rel = v;
-        } else if (k == "ll_devpp" && v.size() > 2) {
+        } else if (k == "acdb_mod" && !v.empty() && v.find("..") == std::string::npos && v[0] != '/') {
+            dc.acdb_mod = v;
+        } else if (k == "ll_devpp" && is_valid_devpp(v)) {
             dc.ll_devpp = v;
         } else if (k == "speaker_channels") {
             dc.speaker_channels = atoi(v.c_str());
@@ -359,19 +414,45 @@ DeviceConf load_device_conf() {
 DeviceConf g_dc;
 
 void set_prop_if_changed(const char *name, const std::string &val) {
-    if (val.empty() || get_prop_str(name) == val) return;
-    const char *rp = access(kResetpropBin, X_OK) == 0 ? kResetpropBin : "resetprop";
-    std::string cmd = std::string(rp) + " -n " + name + " " + val + " >/dev/null 2>&1";
-    system(cmd.c_str());
+    set_prop_safe(name, val);
 }
 
-bool acdb_matches_module() {
-    // vendor overlays live under <module>/system/vendor, odm overlays under <module>/odm.
-    std::string mod_rel = (g_dc.acdb_rel.compare(0, 7, "vendor/") == 0) ? "system/" + g_dc.acdb_rel
-                                                                         : g_dc.acdb_rel;
-    std::string mod_path = std::string(kModRoot) + "/" + mod_rel;
+bool acdb_matches_module(bool force_check = false) {
+    // Prefer self-mounted private path (acdb/patched.acdb), fall back to legacy overlay paths.
+    std::string mod_path = std::string(kModRoot) + "/" + g_dc.acdb_mod;
+    if (access(mod_path.c_str(), R_OK) != 0) {
+        std::string legacy_rel = (g_dc.acdb_rel.compare(0, 7, "vendor/") == 0)
+                                     ? "system/" + g_dc.acdb_rel
+                                     : g_dc.acdb_rel;
+        mod_path = std::string(kModRoot) + "/" + legacy_rel;
+    }
     std::string live_path = "/" + g_dc.acdb_rel;
-    if (access(mod_path.c_str(), R_OK) != 0) return false;
+
+    struct stat sm{}, sl{};
+    if (stat(mod_path.c_str(), &sm) != 0 || stat(live_path.c_str(), &sl) != 0) {
+        return false;
+    }
+    // Bind mount active: identical device + inode, O(1) without reading multi-MB files.
+    if (sm.st_dev == sl.st_dev && sm.st_ino == sl.st_ino && sm.st_size > 0) {
+        return true;
+    }
+    if (sm.st_size <= 0 || sm.st_size != sl.st_size) {
+        return false;
+    }
+
+    static bool has_cache = false, cached_same = false;
+    static std::string c_mod, c_live;
+    static dev_t c_mdev = 0, c_ldev = 0;
+    static ino_t c_mino = 0, c_lino = 0;
+    static off_t c_size = 0;
+    static time_t c_mmtime = 0, c_lmtime = 0;
+    if (!force_check && has_cache && c_mod == mod_path && c_live == live_path &&
+        c_mdev == sm.st_dev && c_mino == sm.st_ino && c_ldev == sl.st_dev &&
+        c_lino == sl.st_ino && c_size == sm.st_size &&
+        c_mmtime == sm.st_mtime && c_lmtime == sl.st_mtime) {
+        return cached_same;
+    }
+
     FILE *a = fopen(mod_path.c_str(), "rb");
     FILE *b = fopen(live_path.c_str(), "rb");
     if (!a || !b) {
@@ -379,32 +460,43 @@ bool acdb_matches_module() {
         if (b) fclose(b);
         return false;
     }
-    fseek(a, 0, SEEK_END); long sa = ftell(a); fseek(a, 0, SEEK_SET);
-    fseek(b, 0, SEEK_END); long sb = ftell(b); fseek(b, 0, SEEK_SET);
-    bool same = (sa > 0 && sa == sb);
-    if (same) {
-        uint8_t ba[4096], bb[4096];
-        size_t ra, rb;
-        while ((ra = fread(ba, 1, sizeof(ba), a)) > 0) {
-            rb = fread(bb, 1, sizeof(bb), b);
-            if (ra != rb || memcmp(ba, bb, ra) != 0) {
-                same = false;
-                break;
-            }
+    bool same = true;
+    uint8_t ba[4096], bb[4096];
+    size_t ra, rb;
+    while ((ra = fread(ba, 1, sizeof(ba), a)) > 0) {
+        rb = fread(bb, 1, sizeof(bb), b);
+        if (ra != rb || memcmp(ba, bb, ra) != 0) {
+            same = false;
+            break;
         }
     }
     fclose(a);
     fclose(b);
+
+    has_cache = true;
+    cached_same = same;
+    c_mod = mod_path; c_live = live_path;
+    c_mdev = sm.st_dev; c_mino = sm.st_ino;
+    c_ldev = sl.st_dev; c_lino = sl.st_ino;
+    c_size = sm.st_size;
+    c_mmtime = sm.st_mtime; c_lmtime = sl.st_mtime;
     return same;
 }
 
-bool is_dolby_implementer() {
+bool is_dolby_implementer(bool force = false) {
+    static int tick_cnt = 0;
+    static bool cached = true;
+    if (!force && tick_cnt > 0) {
+        tick_cnt--;
+        return cached;
+    }
+    tick_cnt = 2; /* refresh every ~4-6s during daemon loop */
     std::string impl = run_cmd_line("settings get global effect_implementer 2>/dev/null");
-    if (impl == "dolby") return true;
-    if (impl == "none" || impl == "misound" || impl == "harmankardon") return false;
+    if (impl == "dolby") return (cached = true);
+    if (impl == "none" || impl == "misound" || impl == "harmankardon") return (cached = false);
     std::string p = get_prop_str("persist.vendor.audio.effectimplenter");
-    if (p == "dolby" || p.empty()) return true;
-    return false;
+    if (p == "dolby" || p.empty()) return (cached = true);
+    return (cached = false);
 }
 
 /* ---------- AudioSystem dlopen helpers (route + volume) ---------- */
@@ -414,7 +506,6 @@ struct AudioSysApi {
     void *handle = nullptr;
     void *sym_get_vol_idx = nullptr;
     void *sym_get_vol_db = nullptr;
-    void *sym_list_patches_vec = nullptr;
 
     void ensure_loaded() {
         if (loaded) return;
@@ -423,7 +514,6 @@ struct AudioSysApi {
         if (!handle) return;
         sym_get_vol_idx = dlsym(handle, "_ZN7android11AudioSystem20getStreamVolumeIndexE19audio_stream_type_tPi15audio_devices_t");
         sym_get_vol_db  = dlsym(handle, "_ZN7android11AudioSystem17getStreamVolumeDBE19audio_stream_type_ti15audio_devices_t");
-        sym_list_patches_vec = dlsym(handle, "_ZN7android11AudioSystem16listAudioPatchesERNSt3__16vectorI11audio_patchNS1_9allocatorIS3_EEEEPj");
     }
 };
 
@@ -462,9 +552,12 @@ bool get_speaker_dolby_vol(int32_t *out_q12_4, float *out_db) {
 
 /* Determine route using `dumpsys media.audio_policy` (safe across Android 16/17 ABI changes).
  * Returns "speaker", "other", or "unknown". */
-std::string detect_route() {
+std::string detect_route(bool *out_idle = nullptr) {
     FILE *p = popen("dumpsys -t 2 media.audio_flinger 2>/dev/null", "r");
-    if (!p) return "unknown";
+    if (!p) {
+        if (out_idle) *out_idle = true;
+        return "unknown";
+    }
     char line[512];
     bool in_out = false, active = false, saw_any = false, saw_speaker = false, saw_other = false;
     while (fgets(line, sizeof(line), p)) {
@@ -493,16 +586,18 @@ std::string detect_route() {
         }
     }
     pclose(p);
-    if (!saw_any) return "speaker"; /* idle default: check via dumpsys policy if needed */
+    if (out_idle) *out_idle = !saw_any;
+    if (!saw_any) return "speaker";
     if (saw_other) return "other";
     if (saw_speaker) return "speaker";
     return "unknown";
 }
 
-/* Check active output devices via audio_policy when flinger is idle. */
+/* Only query dumpsys audio when flinger is idle to avoid redundant IPC every 2s. */
 std::string detect_route_policy_aware() {
-    std::string r = detect_route();
-    if (r == "other") return "other";
+    bool idle = false;
+    std::string r = detect_route(&idle);
+    if (r == "other" || !idle) return r;
     FILE *p = popen("dumpsys -t 2 audio 2>/dev/null | grep -m1 'Devices:'", "r");
     if (p) {
         char line[256] = {0};
@@ -896,7 +991,8 @@ void publish_status(DaemonState &st) {
 void restore_dolby_off(DaemonState &st) {
     AIBinder *pal = get_service_binder(kPalService, kPalDesc);
     if (pal) {
-        const int32_t streams[2] = {kPalStreamLowLatency, kPalStreamUltraLowLatency};
+        std::vector<int32_t> streams = {kPalStreamLowLatency};
+        if (g_dc.has_ull) streams.push_back(kPalStreamUltraLowLatency);
         for (int32_t stype : streams) {
             std::vector<uint32_t> cur;
             if (pal_get_u32_array(pal, stype, kTagDolby, kPidDolbyEnable, 1, &cur) && cur[0] != 0) {
@@ -981,10 +1077,11 @@ void reconcile_tick(DaemonState &st, bool force_resync) {
     st.last_error.clear();
     g_dc = load_device_conf();
     set_prop_if_changed(kLlDevppProp, g_dc.ll_devpp);
+    set_prop_if_changed(kHasUllProp, g_dc.has_ull ? "1" : "0");
     st.enabled = is_enabled();
-    st.dolby_active = is_dolby_implementer();
+    st.dolby_active = is_dolby_implementer(force_resync);
     st.route = detect_route_policy_aware();
-    st.acdb_ok = acdb_matches_module();
+    st.acdb_ok = acdb_matches_module(force_resync);
     st.hal_pid = get_hal_pid();
     st.hal = read_hal_state();
     st.vol_db = 0.0f;
@@ -1168,7 +1265,7 @@ int cmd_probe_dms() {
            vol_ok ? "true" : "false",
            db,
            q12_4,
-           is_dolby_implementer() ? "true" : "false",
+           is_dolby_implementer(true) ? "true" : "false",
            get_hal_pid());
     return snap.ok ? 0 : 1;
 }
@@ -1213,9 +1310,9 @@ int cmd_status(bool oneline) {
         g_dc = load_device_conf();
         DaemonState st;
         st.enabled = is_enabled();
-        st.dolby_active = is_dolby_implementer();
+        st.dolby_active = is_dolby_implementer(true);
         st.route = detect_route_policy_aware();
-        st.acdb_ok = acdb_matches_module();
+        st.acdb_ok = acdb_matches_module(true);
         st.hal_pid = get_hal_pid();
         st.hal = read_hal_state();
         st.phase = st.enabled ? "daemon_not_running" : "disabled";

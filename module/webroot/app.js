@@ -58,7 +58,9 @@
     $("val-route").textContent = routeText(st.route);
     $("sub-route").textContent = "Dolby " + (st.dolby_active ? "ON" : "OFF");
     $("val-hits").textContent = String(st.hal_hits ?? 0);
-    $("sub-hits").textContent = "sel=" + (st.hal_selector || "0x0");
+    const streamMap = { ll: "LL", ull: "ULL", "ll+ull": "LL+ULL", none: "空闲" };
+    const streamTxt = streamMap[st.active_streams] || st.active_streams || "空闲";
+    $("sub-hits").textContent = "sel=" + (st.hal_selector || "0x0") + " · 轨: " + streamTxt;
     $("val-params").textContent = st.dms_online ? (st.param_count + " 项") : "离线";
     $("sub-params").textContent = "更新 " + (st.last_updated_params ?? 0) + " / 同步 " + (st.sync_count ?? 0);
     $("val-vol").textContent = (typeof st.vol_db === "number" ? st.vol_db.toFixed(1) : "-") + " dB";
@@ -68,7 +70,14 @@
 
     const errBox = $("err-box");
     if (st.last_error) {
-      errBox.textContent = "错误: " + st.last_error;
+      const errMap = {
+        acdb_mismatch_or_missing: "ACDB 挂载未生效或文件不一致（请查看 /dev/.GameSpeakerDolby/mount.log）",
+        pal_unavailable: "高通 IPAL 服务不可用",
+        idms_unavailable: "杜比 IDms 服务不可用",
+        pal_enable_failed: "向 DSP 启用杜比快轨失败",
+      };
+      const friendly = errMap[st.last_error];
+      errBox.textContent = friendly ? ("错误: " + friendly + " (" + st.last_error + ")") : ("错误: " + st.last_error);
       errBox.classList.remove("hidden");
     } else {
       errBox.classList.add("hidden");
