@@ -550,28 +550,63 @@ bool get_speaker_dolby_vol(int32_t *out_q12_4, float *out_db) {
     return true;
 }
 
-/* Determine route using `dumpsys media.audio_policy` (safe across Android 16/17 ABI changes).
- * Returns "speaker", "other", or "unknown". */
-std::string detect_route(bool *out_idle = nullptr) {
+struct FlingerState {
+    std::string route = "unknown";
+    bool idle = true;
+    bool ll_media = false;
+    bool ll_ring_or_call = false;
+    bool ll_non_media_active = false;
+    bool ull_media = false;
+    bool ull_ring_or_call = false;
+    bool ull_non_media_active = false;
+};
+
+/* Parse AudioFlinger once for both route and active fast-thread track stream types. */
+FlingerState inspect_audio_flinger() {
+    FlingerState fs;
     FILE *p = popen("dumpsys -t 2 media.audio_flinger 2>/dev/null", "r");
-    if (!p) {
-        if (out_idle) *out_idle = true;
-        return "unknown";
-    }
-    char line[512];
-    bool in_out = false, active = false, saw_any = false, saw_speaker = false, saw_other = false;
+    if (!p) return fs;
+
+    char line[1024];
+    bool in_out = false, active = false, is_ll = false, is_ull = false, in_tracks = false;
+    bool saw_any = false, saw_speaker = false, saw_other = false;
+    bool th_media = false, th_ring_call = false, th_non_media = false;
+
+    auto flush_thread = [&]() {
+        if (!in_out) return;
+        if (is_ull) {
+            if (th_media) fs.ull_media = true;
+            if (th_ring_call) fs.ull_ring_or_call = true;
+            if (th_non_media) fs.ull_non_media_active = true;
+        } else if (is_ll) {
+            if (th_media) fs.ll_media = true;
+            if (th_ring_call) fs.ll_ring_or_call = true;
+            if (th_non_media) fs.ll_non_media_active = true;
+        }
+        in_out = false;
+        active = false;
+        is_ll = false;
+        is_ull = false;
+        in_tracks = false;
+        th_media = false;
+        th_ring_call = false;
+        th_non_media = false;
+    };
+
     while (fgets(line, sizeof(line), p)) {
         if (strncmp(line, "Output thread ", 14) == 0) {
+            flush_thread();
             in_out = true;
-            active = false;
             continue;
         }
-        if (strncmp(line, "Input thread ", 13) == 0 || strncmp(line, "Historical Thread Log", 21) == 0) {
-            in_out = false;
-            active = false;
+        if (strncmp(line, "Input thread ", 13) == 0 ||
+            strncmp(line, "Global session", 14) == 0 ||
+            strncmp(line, "Historical Thread Log", 21) == 0) {
+            flush_thread();
             continue;
         }
         if (!in_out) continue;
+
         if (strstr(line, "Standby: no")) {
             active = true;
             saw_any = true;
@@ -583,33 +618,72 @@ std::string detect_route(bool *out_idle = nullptr) {
             } else {
                 saw_other = true;
             }
+        } else if (strstr(line, "AudioStreamOut:") && strstr(line, "AUDIO_OUTPUT_FLAG_FAST")) {
+            if (strstr(line, "AUDIO_OUTPUT_FLAG_RAW")) {
+                is_ull = true;
+                is_ll = false;
+            } else {
+                is_ll = true;
+                is_ull = false;
+            }
+        } else if (strstr(line, "Tracks of which ")) {
+            in_tracks = true;
+            continue;
+        } else if (in_tracks) {
+            if (line[0] == '\n' || line[0] == '\r' ||
+                strstr(line, "Effect Chains") || strstr(line, "In buffer") ||
+                strstr(line, "Local log") || strstr(line, "AudioMixer tracks") ||
+                strstr(line, "FastMixer") || strstr(line, "Hal stream dump")) {
+                in_tracks = false;
+                continue;
+            }
+            if (strstr(line, "Client(pid/uid)")) continue;
+            if (!strstr(line, " yes ")) continue;
+            const char *hx = strstr(line, " 0x");
+            if (!hx) continue;
+            unsigned int fl = 0, fmt = 0, chm = 0, usg = 0;
+            int sr = 0, st = -1, ct = 0;
+            if (sscanf(hx + 1, "0x%x %x %x %d %d %x %d",
+                       &fl, &fmt, &chm, &sr, &st, &usg, &ct) == 7) {
+                bool is_media = (st == 3 || usg == 1u || usg == 0xEu);
+                bool is_ring_call = (st == 0 || st == 2 || st == 4 ||
+                                     usg == 2u || usg == 4u || usg == 6u);
+                if (is_media) th_media = true;
+                if (is_ring_call) th_ring_call = true;
+                if (!is_media && !is_ring_call) th_non_media = true;
+            }
         }
     }
+    flush_thread();
     pclose(p);
-    if (out_idle) *out_idle = !saw_any;
-    if (!saw_any) return "speaker";
-    if (saw_other) return "other";
-    if (saw_speaker) return "speaker";
-    return "unknown";
+
+    fs.idle = !saw_any;
+    if (!saw_any) fs.route = "speaker";
+    else if (saw_other) fs.route = "other";
+    else if (saw_speaker) fs.route = "speaker";
+    else fs.route = "unknown";
+    return fs;
 }
 
 /* Only query dumpsys audio when flinger is idle to avoid redundant IPC every 2s. */
-std::string detect_route_policy_aware() {
-    bool idle = false;
-    std::string r = detect_route(&idle);
-    if (r == "other" || !idle) return r;
-    FILE *p = popen("dumpsys -t 2 audio 2>/dev/null | grep -m1 'Devices:'", "r");
-    if (p) {
-        char line[256] = {0};
-        if (fgets(line, sizeof(line), p)) {
-            if (strstr(line, "bt_a2dp") || strstr(line, "usb_headset") ||
-                strstr(line, "wired_head") || strstr(line, "ble_headset")) {
-                pclose(p);
-                return "other";
+std::string detect_route_policy_aware(FlingerState *out_fs = nullptr) {
+    FlingerState fs = inspect_audio_flinger();
+    std::string r = fs.route;
+    if (r != "other" && fs.idle) {
+        FILE *p = popen("dumpsys -t 2 audio 2>/dev/null | grep -m1 'Devices:'", "r");
+        if (p) {
+            char line[256] = {0};
+            if (fgets(line, sizeof(line), p)) {
+                if (strstr(line, "bt_a2dp") || strstr(line, "usb_headset") ||
+                    strstr(line, "wired_head") || strstr(line, "ble_headset")) {
+                    r = "other";
+                    fs.route = "other";
+                }
             }
+            pclose(p);
         }
-        pclose(p);
     }
+    if (out_fs) *out_fs = fs;
     return r;
 }
 
@@ -1073,6 +1147,21 @@ bool sync_stream(AIBinder *pal, int32_t stream_type, bool disable_misound,
     return true;
 }
 
+void disable_stream_dolby(AIBinder *pal, int32_t stream_type, bool restore_misound,
+                          DaemonState &st, uint64_t &applied_hash_slot) {
+    if (applied_hash_slot == 0) return;
+    std::vector<uint32_t> cur;
+    if (pal_get_u32_array(pal, stream_type, kTagDolby, kPidDolbyEnable, 1, &cur) && cur[0] != 0) {
+        uint32_t zero = 0;
+        pal_set_u32_array(pal, stream_type, kTagDolby, kPidDolbyEnable, &zero, 1);
+    }
+    if (restore_misound && st.misound_saved) {
+        pal_set_u32_array(pal, kPalStreamLowLatency, kTagMiSound, kPidMiSoundEnable, &st.misound_prev, 1);
+        st.misound_saved = false;
+    }
+    applied_hash_slot = 0;
+}
+
 void reconcile_tick(DaemonState &st, bool force_resync) {
     st.last_error.clear();
     g_dc = load_device_conf();
@@ -1080,7 +1169,8 @@ void reconcile_tick(DaemonState &st, bool force_resync) {
     set_prop_if_changed(kHasUllProp, g_dc.has_ull ? "1" : "0");
     st.enabled = is_enabled();
     st.dolby_active = is_dolby_implementer(force_resync);
-    st.route = detect_route_policy_aware();
+    FlingerState fs;
+    st.route = detect_route_policy_aware(&fs);
     st.acdb_ok = acdb_matches_module(force_resync);
     st.hal_pid = get_hal_pid();
     st.hal = read_hal_state();
@@ -1122,6 +1212,24 @@ void reconcile_tick(DaemonState &st, bool force_resync) {
     /* Request HAL to select MiDolbyFast (0x7f11/0x7f12) for speaker PAL1 queries. */
     set_request_prop("dolby");
 
+    /* Only enable Dolby when an active media/game track is present and no ring/alarm/call is active. */
+    bool allow_ll = fs.ll_media && !fs.ll_ring_or_call;
+    bool allow_ull = g_dc.has_ull && fs.ull_media && !fs.ull_ring_or_call;
+    if (!allow_ll && !allow_ull) {
+        if (st.applied_hash_ll != 0 || st.applied_hash_ull != 0) {
+            restore_dolby_off(st);
+        }
+        st.active_streams = "none";
+        st.applied_hash = 0;
+        st.last_updated_params = 0;
+        st.phase = (fs.ll_ring_or_call || fs.ll_non_media_active ||
+                    fs.ull_ring_or_call || fs.ull_non_media_active)
+                       ? "non_media_bypass"
+                       : "waiting_stream";
+        publish_status(st);
+        return;
+    }
+
     /* Pull live Dolby tuning from IDms/default. */
     DmsSnapshot snap = query_dms_snapshot();
     st.dms_online = snap.ok;
@@ -1147,12 +1255,19 @@ void reconcile_tick(DaemonState &st, bool force_resync) {
 
     uint32_t total_updated = 0;
     bool enable_failed = false;
-    bool ll_active = sync_stream(pal, kPalStreamLowLatency, true, snap, st, force_resync,
-                                 st.applied_hash_ll, &total_updated, &enable_failed);
+    bool ll_active = false;
+    if (allow_ll) {
+        ll_active = sync_stream(pal, kPalStreamLowLatency, true, snap, st, force_resync,
+                                st.applied_hash_ll, &total_updated, &enable_failed);
+    } else {
+        disable_stream_dolby(pal, kPalStreamLowLatency, true, st, st.applied_hash_ll);
+    }
     bool ull_active = false;
-    if (g_dc.has_ull) {
+    if (allow_ull) {
         ull_active = sync_stream(pal, kPalStreamUltraLowLatency, false, snap, st, force_resync,
                                  st.applied_hash_ull, &total_updated, &enable_failed);
+    } else if (g_dc.has_ull) {
+        disable_stream_dolby(pal, kPalStreamUltraLowLatency, false, st, st.applied_hash_ull);
     }
     AIBinder_decStrong(pal);
 

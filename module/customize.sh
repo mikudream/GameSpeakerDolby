@@ -49,6 +49,7 @@ ui_print "- 当前设备：${MODEL:-未知}（${DEV:-未知}），采用按能�
 ZN_LOADER=""
 ZYGISK_FOUND=""
 ZN_OLD=0
+ZN_NYA=0
 Z_SEEN="
 "
 for ZBASE in /data/adb/modules_update /data/adb/modules; do
@@ -83,6 +84,18 @@ ${ZID}
             *) continue ;;
         esac
 
+        case "${ZID}|${ZNAME}" in
+            *[Nn]ya[Zz]ygisk*)
+                [ -z "$ZYGISK_FOUND" ] && ZYGISK_FOUND="${ZNAME} (${ZID})"
+                ZN_NYA=1
+                continue
+                ;;
+            *[Kk]ri[Zz]ygisk*|*[Zz][Nn][Nn]ext*)
+                ZN_LOADER="${ZNAME} (${ZID})"
+                break 2
+                ;;
+        esac
+
         if [ "$ZID" = "zygisksu" ]; then
             ZVC=$(sed -n 's/^versionCode=//p' "$ZPROP" 2>/dev/null | head -n 1)
             case "$ZVC" in
@@ -103,7 +116,7 @@ ${ZID}
         fi
 
         case "${ZID}|${ZNAME}" in
-            *[Nn]ya[Zz]ygisk*|*[Kk]ri[Zz]ygisk*|*[Zz][Nn][Nn]ext*|*[Zz]ygisk[Nn]ext*)
+            *[Zz]ygisk[Nn]ext*)
                 ZN_LOADER="${ZNAME} (${ZID})"
                 break 2
                 ;;
@@ -137,7 +150,7 @@ if [ -z "$ZN_LOADER" ] && [ -z "$ZYGISK_FOUND" ]; then
 fi
 
 if [ -z "$ZN_LOADER" ] && [ -z "$ZYGISK_FOUND" ]; then
-    abort "安装失败：未检测到任何 Zygisk 实现。本模块需要 Zygisk 环境（推荐支持 zn_modules.txt / Native API 4 的 Zygisk Next、NyaZygisk、KriZygisk，或普通 Zygisk + ZNNext）。"
+    abort "安装失败：未检测到任何 Zygisk 实现。本模块需要 Zygisk 环境（推荐支持 zn_modules.txt / Native API 4 的 Zygisk Next（>= 864）、KriZygisk，或普通 Zygisk + ZNNext）。"
 fi
 
 if [ ! -x /data/adb/ksu/bin/resetprop ] && [ ! -x /data/adb/ap/bin/resetprop ] && ! command -v resetprop >/dev/null 2>&1; then
@@ -146,9 +159,12 @@ fi
 
 if [ -n "$ZN_LOADER" ]; then
     ui_print "- 基础环境：arm64，原生注入加载器=${ZN_LOADER}，resetprop 可用"
+elif [ "$ZN_NYA" = "1" ]; then
+    ui_print "! 警告：检测到 ${ZYGISK_FOUND}，实测 NyaZygisk v2.7.2 目前无法向高通 vendor 音频 HAL（audiohalservice.qti）注入，重启后可能显示 HAL Hook 未挂载。"
+    ui_print "! 提示：建议换用 Zygisk Next（>= 864）；若后续新版 NyaZygisk 修复了 vendor HAL 注入也可直接生效。"
 elif [ "$ZN_OLD" = "1" ]; then
-    ui_print "! 警告：检测到 ${ZYGISK_FOUND}，版本低于 864，Native API 4 可能不兼容（已按方案 B 继续安装）。"
-    ui_print "! 提示：若重启后 WebUI 显示 HAL Hook 未挂载，请升级 Zygisk Next（>= 864）或改用 NyaZygisk / KriZygisk。"
+    ui_print "! 警告：检测到 ${ZYGISK_FOUND}，版本低于 864，Native API 4 可能不兼容。"
+    ui_print "! 提示：若重启后 WebUI 显示 HAL Hook 未挂载，请升级 Zygisk Next（>= 864）或改用 KriZygisk。"
 else
     ui_print "! 警告：检测到 ${ZYGISK_FOUND}，但未能确认其支持底层原生进程注入（zn_modules.txt / Native API 4），已继续安装。"
     ui_print "! 提示：普通 Zygisk（ReZygisk / NeoZygisk / Magisk 内置）若无 ZNNext 加载器，重启后 HAL Hook 将无法挂载。"
@@ -247,7 +263,7 @@ print_compat_diag() {
     D_REASON="$1"
     ui_print "!"
     ui_print "! 安装条件未满足，正在收集小米骁龙设备兼容性诊断信息（不含隐私数据）..."
-    ui_print "========== GameSpeakerDolby 兼容性诊断 (v1.2.2) =========="
+    ui_print "========== GameSpeakerDolby 兼容性诊断 (v1.2.3) =========="
     ui_print "失败原因：${D_REASON}"
     OS_STR="${MIOS:-${MIUI:-未知}}"
     ui_print "设备：${MODEL:-未知} (${DEV:-未知}) | 品牌：${BRAND:-未知} | 系统：${OS_STR} (${INC_VER:-未知}) / Android ${AND_VER:-?} (SDK ${AND_SDK:-?})"

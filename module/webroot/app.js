@@ -29,6 +29,7 @@
     switch (phase) {
       case "synced": return ["已同步", "badge-ok"];
       case "waiting_stream": return ["等待外放快轨流", "badge-warn"];
+      case "non_media_bypass": return ["非媒体轨旁路", "badge-idle"];
       case "non_speaker": return ["非外放路由", "badge-idle"];
       case "dolby_inactive": return ["杜比未启用", "badge-idle"];
       case "disabled": return ["已停用", "badge-idle"];
