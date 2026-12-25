@@ -2,7 +2,7 @@
 
 在 DSP 侧挂入杜比并实时镜像系统或第三方 DAX3 调音，保留游戏 `FAST` / `RAW` 原生低延迟不卡顿，仅作用于外放。
 
-> 当前版本：**v1.2** ｜ 作者：**月见里幽瞳 / Gemini** ｜ 适用范围：**高通 AudioReach + 澎湃OS（HyperOS）内置杜比 DAX3 机型，按能力自动检测**（已实机验证：REDMI K90 Pro Max `myron`）
+> 当前版本：**v1.2.1** ｜ 作者：**月见里幽瞳 / Gemini** ｜ 适用范围：**高通 AudioReach + 澎湃OS（HyperOS）内置杜比 DAX3 机型，按能力自动检测**（已实机验证：REDMI K90 Pro Max `myron`）
 
 ---
 
@@ -17,7 +17,7 @@
   - **独立使用**：无第三方音效模块时，直接镜像系统自带杜比全景声的当前参数。
   - **兼容第三方 DAX3 调音模块**：如 `k90pm_audio_plus` 等修改 `dax-default.xml` 的模块，会自动镜像其生效参数。
 - **仅作用于外放**：耳机 / 蓝牙 / USB 等非外放路由自动退避，不干预原生通路。
-- **刷入即检（全中文，按能力不按机型）**：安装阶段全流程中文输出（含详细失败原因），自动完成 Zygisk Next API 4、AudioReach 库与 `acdb_ioctl` 符号、ACDB 自动发现与扬声器能力解析、ACDB 补丁自检、`IDms` / `IPAL` 实时探测及模块冲突扫描（全程约 1～2 秒）。
+- **刷入即检（全中文，按能力不按机型）**：安装阶段全流程中文输出（含详细失败原因）；在**小米/Redmi/POCO 骁龙机型**上若兼容性条件不满足，会自动在安装界面打印不含隐私数据的诊断摘要（HAL 位数、AudioReach 库、VINTF/AIDL 服务、ACDB 扫描与 `IDms`/`IPAL` 探测结果），方便截图或保存日志反馈适配。
 - **独立挂载，不依赖元模块（v1.2+）**：补丁后的 ACDB 存放在模块私有路径 `acdb/patched.acdb` 并启用 `skip_mount`，通过 `mount_acdb.sh` 在 `post-fs-data` 与 `post-mount` 双阶段自行 `mount -o bind`，兼容 `hybrid_mount`、`meta-overlayfs`、`meta-magic_mount`、Magisk、APatch 及无元模块的 KernelSU。
 - **轻量 WebUI**：内置 KernelSU WebUI（单行 JSON 通信，兼容 KSU-Next），可查看 HAL Hook、命中计数、活跃流（`ll` / `ull` / `ll+ull`）、调音指纹与音量，支持开关与强制重同步。
 
@@ -69,11 +69,11 @@
 
 ## 安装与使用
 
-1. 前往 [Releases](../../releases) 下载 `GameSpeakerDolby-v1.2-ksu.zip`。
+1. 前往 [Releases](../../releases) 下载 `GameSpeakerDolby-v1.2.1-ksu.zip`。
 2. 在 KernelSU / Magisk 中刷入（或通过 `adb` 安装）：
    ```sh
-   adb push GameSpeakerDolby-v1.2-ksu.zip /sdcard/Download/
-   adb shell su -c "/data/adb/ksu/bin/ksud module install /sdcard/Download/GameSpeakerDolby-v1.2-ksu.zip"
+   adb push GameSpeakerDolby-v1.2.1-ksu.zip /sdcard/Download/
+   adb shell su -c "/data/adb/ksu/bin/ksud module install /sdcard/Download/GameSpeakerDolby-v1.2.1-ksu.zip"
    ```
 3. 确认刷入日志末尾显示 `[完成] 全部能力检测通过（N 声道外放），请重启设备生效！` 后**重启设备**。
 4. 重启后可在 KernelSU 模块列表中点击 **WebUI** 查看实时状态，或点击 **Action** 按钮快捷切换启停。
@@ -114,7 +114,7 @@ su -c "/data/adb/modules/GameSpeakerDolby/bin/acdb_fast_patcher check /odm/etc/a
 powershell -NoProfile -ExecutionPolicy Bypass -File .\build.ps1
 ```
 
-构建产物：`dist/GameSpeakerDolby-v1.2-ksu.zip`
+构建产物：`dist/GameSpeakerDolby-v1.2.1-ksu.zip`
 
 离线校验 ACDB 补丁（需自行从设备提取 `refs/Mi_acdb_cal.acdb.stock` 与参考 `refs/Mi_acdb_cal.acdb.myron_ref`；`patcher_host.exe` 可用 zig 以 `-target x86_64-windows-gnu` 编译同一份源码）：
 

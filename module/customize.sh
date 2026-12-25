@@ -6,7 +6,7 @@ CONF_DIR="${GSD_CONF_DIR:-/data/adb/GameSpeakerDolby}"
 
 ui_print "- 正在运行「游戏外放杜比」环境与能力检测..."
 
-# 1. 架构检查
+# 1. 架构检查与设备基础信息采集
 ARCH_VAL="${ARCH:-}"
 if [ -z "$ARCH_VAL" ]; then
     case "$(uname -m 2>/dev/null)" in
@@ -19,6 +19,30 @@ fi
 
 DEV=$(getprop ro.product.device)
 MODEL=$(getprop ro.product.model)
+BRAND=$(getprop ro.product.brand)
+MFR=$(getprop ro.product.manufacturer)
+MIOS=$(getprop ro.mi.os.version.name)
+MIUI=$(getprop ro.miui.ui.version.name)
+SOC_MFR=$(getprop ro.soc.manufacturer)
+SOC_MOD=$(getprop ro.soc.model)
+HW=$(getprop ro.hardware)
+BOOT_HW=$(getprop ro.boot.hardware)
+PLAT=$(getprop ro.board.platform)
+AND_VER=$(getprop ro.build.version.release)
+AND_SDK=$(getprop ro.build.version.sdk)
+INC_VER=$(getprop ro.build.version.incremental)
+
+IS_XIAOMI=0
+case "${BRAND}|${MFR}" in
+    *[Xx][Ii][Aa][Oo][Mm][Ii]*|*[Rr][Ee][Dd][Mm][Ii]*|*[Pp][Oo][Cc][Oo]*) IS_XIAOMI=1 ;;
+esac
+[ -n "$MIOS" ] || [ -n "$MIUI" ] && IS_XIAOMI=1
+
+IS_QCOM=0
+case "${SOC_MFR}|${HW}|${BOOT_HW}|${SOC_MOD}" in
+    *[Qq][Tt][Ii]*|*[Qq]ualcomm*|*qcom*|*[Ss][Mm][0-9]*|*[Ss][Dd][Mm][0-9]*) IS_QCOM=1 ;;
+esac
+
 ui_print "- 当前设备：${MODEL:-未知}（${DEV:-未知}），采用按能力自动检测（不限制机型）"
 
 # 2. Zygisk Next 与 resetprop 检查
@@ -46,6 +70,212 @@ if [ ! -x /data/adb/ksu/bin/resetprop ] && [ ! -x /data/adb/ap/bin/resetprop ] &
 fi
 ui_print "- 基础环境：arm64，Zygisk Next versionCode=$ZN_VC，resetprop 可用"
 
+# 公共解析与兼容性诊断辅助函数
+kv_from() { printf '%s\n' "$1" | sed -n "s/^$2=//p" | head -n 1; }
+
+translate_inspect_err() {
+    case "$1" in
+        no_speaker_dolby_dap)    echo "未找到外放杜比 DAP 模块（0x100108DB）" ;;
+        no_speaker_ll_graph)     echo "未找到外放低延迟（LL / 0xA100000E）图" ;;
+        bad_speaker_ll_group)    echo "外放 LL 图（0xA100000E）结构不符合预期" ;;
+        unsupported_ll_topology) echo "外放 LL 快轨图拓扑不是标准 4 子图结构，暂不支持" ;;
+        no_speaker_mfc)          echo "未找到杜比后级 MFC（0x07001015）声道配置模块" ;;
+        malformed_sgit)          echo "ACDB 的 SGIT 区块格式异常" ;;
+        missing_chunk_*)         echo "ACDB 缺少必要区块 ${1#missing_chunk_}" ;;
+        invalid)                 echo "不是有效的 ACDB 文件" ;;
+        ''|none)                 echo "未知原因" ;;
+        *)                       echo "$1" ;;
+    esac
+}
+
+spk_xml_channels() {
+    awk '/<out-device>/{ind=1;spk=0;uc=0;ch=""}
+        ind&&/<id>PAL_DEVICE_OUT_SPEAKER<\/id>/{spk=1}
+        ind&&/<usecase>/{uc=1}
+        ind&&spk&&!uc&&ch==""&&/<channels>/{s=$0;gsub(/[^0-9]/,"",s);ch=s}
+        /<\/out-device>/{if(spk&&ch!=""){print ch;exit} ind=0}' "$1" 2>/dev/null
+}
+
+find_xml_speaker_ch() {
+    for fx in $(find /odm/etc -maxdepth 4 -type f -name 'resourcemanager*.xml' 2>/dev/null | sort) \
+              $(find "/vendor/etc/audio/sku_$PLAT" -maxdepth 1 -type f -name 'resourcemanager*.xml' 2>/dev/null | sort); do
+        fc=$(spk_xml_channels "$fx")
+        if [ -n "$fc" ]; then
+            printf '%s|%s\n' "$fc" "$fx"
+            return 0
+        fi
+    done
+    return 1
+}
+
+elf_bits() {
+    if [ ! -r "$1" ]; then
+        echo "?"
+        return
+    fi
+    if command -v od >/dev/null 2>&1; then
+        eb=$(od -An -tx1 -j4 -N1 "$1" 2>/dev/null | tr -d ' \t\r\n')
+        case "$eb" in
+            01) echo "32bit"; return ;;
+            02) echo "64bit"; return ;;
+        esac
+    fi
+    echo "?bit"
+}
+
+check_ar_dir() {
+    adir="$1"
+    if [ ! -d "$adir" ]; then
+        echo "目录不存在"
+        return
+    fi
+    aout=""
+    for aname in libar-gsl.so libar-acdb.so libar-pal.so; do
+        short="${aname#libar-}"
+        short="${short%.so}"
+        ap="$adir/$aname"
+        if [ -r "$ap" ]; then
+            if [ "$aname" = "libar-pal.so" ]; then
+                aout="${aout}${short}=Y "
+            elif grep -a -q 'acdb_ioctl' "$ap" 2>/dev/null; then
+                aout="${aout}${short}=Y(sym) "
+            else
+                aout="${aout}${short}=Y(nosym) "
+            fi
+        else
+            aout="${aout}${short}=N "
+        fi
+    done
+    printf '%s\n' "${aout% }"
+}
+
+run_with_to() {
+    sec="$1"
+    shift
+    if command -v timeout >/dev/null 2>&1; then
+        timeout "$sec" "$@"
+    else
+        "$@"
+    fi
+}
+
+print_compat_diag() {
+    D_REASON="$1"
+    ui_print "!"
+    ui_print "! 安装条件未满足，正在收集小米骁龙设备兼容性诊断信息（不含隐私数据）..."
+    ui_print "========== GameSpeakerDolby 兼容性诊断 (v1.2.1) =========="
+    ui_print "失败原因：${D_REASON}"
+    OS_STR="${MIOS:-${MIUI:-未知}}"
+    ui_print "设备：${MODEL:-未知} (${DEV:-未知}) | 品牌：${BRAND:-未知} | 系统：${OS_STR} (${INC_VER:-未知}) / Android ${AND_VER:-?} (SDK ${AND_SDK:-?})"
+    ui_print "平台：soc=${SOC_MOD:-?} plat=${PLAT:-?} hw=${HW:-?} mfr=${SOC_MFR:-?}"
+
+    # 音频 HAL 二进制及位数
+    HAL_INFO=""
+    HAL_CNT=0
+    for hb in /vendor/bin/hw/*audio*; do
+        [ -e "$hb" ] || continue
+        HAL_CNT=$((HAL_CNT + 1))
+        [ "$HAL_CNT" -le 6 ] || break
+        HAL_INFO="${HAL_INFO}${hb##*/}($(elf_bits "$hb")) "
+    done
+    ui_print "音频HAL：${HAL_INFO:-未发现 /vendor/bin/hw/*audio*}"
+
+    # 运行中的音频/杜比进程
+    PROC_INFO=""
+    if [ "$(getprop sys.boot_completed)" = "1" ]; then
+        PROC_INFO=$(ps -A 2>/dev/null | awk 'tolower($0) ~ /audio|dolby/ && $0 !~ /awk/ {n++; if (n<=8) printf "%s(%s) ", $NF, $2}')
+    fi
+    ui_print "运行进程：${PROC_INFO:-无/未开机}"
+
+    # AudioReach 动态库（64/32位）
+    ui_print "AR库(64位)：$(check_ar_dir /vendor/lib64)"
+    ui_print "AR库(32位)：$(check_ar_dir /vendor/lib)"
+
+    # AIDL 服务（service list）
+    if [ "$(getprop sys.boot_completed)" = "1" ]; then
+        SVC_INFO=$(run_with_to 2 service list 2>/dev/null | grep -iE 'dolby|pal' | head -n 8 | awk '{printf "%s ", $2}')
+        ui_print "AIDL服务：${SVC_INFO:-未发现 dolby/pal 服务}"
+    else
+        ui_print "AIDL服务：跳过（未开机）"
+    fi
+
+    # VINTF manifest 声明（可发现 HIDL/AIDL 接口）
+    VINTF_INFO=$(grep -hiEo 'vendor\.(dolby|qti\.hardware\.pal)[^<" ]*' \
+        /vendor/etc/vintf/manifest*.xml /vendor/etc/vintf/manifest/*.xml \
+        /odm/etc/vintf/manifest*.xml /odm/etc/vintf/manifest/*.xml 2>/dev/null | \
+        sort -u | head -n 8 | tr '\n' ' ')
+    ui_print "VINTF声明：${VINTF_INFO:-未发现 dolby/pal 声明}"
+
+    # 若尚未解压诊断二进制，临时解出以便执行 ACDB inspect 与在线探测
+    D_PATCHER="$MODPATH/bin/acdb_fast_patcher"
+    D_DAEMON="$MODPATH/bin/fastdolbyd"
+    if [ ! -x "$D_PATCHER" ] && [ -r "$ZIPFILE" ]; then
+        unzip -oq "$ZIPFILE" 'bin/acdb_fast_patcher' -d "$MODPATH" 2>/dev/null || :
+        [ -f "$D_PATCHER" ] && chmod 0755 "$D_PATCHER" 2>/dev/null || :
+    fi
+    if [ ! -x "$D_DAEMON" ] && [ "$(getprop sys.boot_completed)" = "1" ] && [ -r "$ZIPFILE" ]; then
+        unzip -oq "$ZIPFILE" 'bin/fastdolbyd' -d "$MODPATH" 2>/dev/null || :
+        [ -f "$D_DAEMON" ] && chmod 0755 "$D_DAEMON" 2>/dev/null || :
+    fi
+
+    # ACDB 扫描（最多 8 个）
+    D_LIST="$MODPATH/.diag_acdb"
+    : > "$D_LIST" 2>/dev/null || :
+    for dd in /odm/etc/acdbdata /vendor/etc/acdbdata; do
+        [ -d "$dd" ] || continue
+        find "$dd" -maxdepth 3 -type f -name '*.acdb' 2>/dev/null | sort >> "$D_LIST"
+    done
+    D_ACDB_N=0
+    if [ -r "$D_LIST" ]; then
+        while IFS= read -r df; do
+            [ -n "$df" ] && [ -r "$df" ] || continue
+            D_ACDB_N=$((D_ACDB_N + 1))
+            [ "$D_ACDB_N" -le 8 ] || break
+            DSZ=$(wc -c < "$df" 2>/dev/null | tr -d ' \t\r\n')
+            if [ -x "$D_PATCHER" ]; then
+                DOUT=$("$D_PATCHER" inspect "$df" 2>/dev/null)
+                ui_print "ACDB[${D_ACDB_N}]：${df} (${DSZ:-?}B) | dolby=$(kv_from "$DOUT" dolby_found) mfc=$(kv_from "$DOUT" post_mfc_found) ch=$(kv_from "$DOUT" speaker_channels) ll=$(kv_from "$DOUT" ll_instances) ull=$(kv_from "$DOUT" ull_instances) devpp=$(kv_from "$DOUT" ll_devpp) state=$(kv_from "$DOUT" state) err=$(kv_from "$DOUT" error)"
+            else
+                ui_print "ACDB[${D_ACDB_N}]：${df} (${DSZ:-?}B)"
+            fi
+        done < "$D_LIST"
+        rm -f "$D_LIST" 2>/dev/null || :
+    fi
+    [ "$D_ACDB_N" -eq 0 ] && ui_print "ACDB扫描：未在 /odm 或 /vendor acdbdata 下发现 .acdb"
+
+    # 在线 DMS / IPAL 探测（优先复用已有 $PROBE）
+    if [ "$(getprop sys.boot_completed)" = "1" ]; then
+        D_PROBE="${PROBE:-}"
+        if [ -z "$D_PROBE" ] && [ -x "$D_DAEMON" ]; then
+            D_PROBE=$(run_with_to 3 "$D_DAEMON" probe-dms 2>&1)
+        fi
+        if [ -n "$D_PROBE" ]; then
+            dpv() { printf '%s\n' "$D_PROBE" | sed -n "s/.*\"$1\"[[:space:]]*:[[:space:]]*\"\{0,1\}\([^\",}]*\)\"\{0,1\}.*/\1/p" | head -n 1; }
+            ui_print "在线探测：dms=$(dpv dms_ok)/$(dpv dms_error) params=$(dpv mapped_param_count) pal=$(dpv pal_online) vol=$(dpv vol_ok) dolby=$(dpv dolby_implementer) hal_pid=$(dpv hal_pid)"
+        else
+            ui_print "在线探测：不可用"
+        fi
+    fi
+
+    # XML 外放声道与音效实现者
+    D_XML=$(find_xml_speaker_ch)
+    D_IMPL=$(settings get global effect_implementer 2>/dev/null)
+    D_PIMPL=$(getprop persist.vendor.audio.effectimplenter)
+    if [ -n "$D_XML" ]; then
+        ui_print "XML外放声道：${D_XML%%|*}ch (${D_XML#*|}) | impl=${D_IMPL:-空} / prop=${D_PIMPL:-空}"
+    else
+        ui_print "XML外放声道：未找到 | impl=${D_IMPL:-空} / prop=${D_PIMPL:-空}"
+    fi
+    ui_print "========== 诊断结束（请截图或点击右上角保存日志反馈） =========="
+}
+
+abort_with_diag() {
+    if [ "$IS_XIAOMI" = "1" ] && [ "$IS_QCOM" = "1" ]; then
+        print_compat_diag "$1"
+    fi
+    abort "$1"
+}
+
 # 3. 高通 AudioReach HAL 与 Hook 符号检查
 HAL_BIN=/vendor/bin/hw/audiohalservice.qti
 GSL_SO=/vendor/lib64/libar-gsl.so
@@ -53,17 +283,17 @@ ACDB_SO=/vendor/lib64/libar-acdb.so
 PAL_SO=/vendor/lib64/libar-pal.so
 
 [ -x "$HAL_BIN" ] ||
-    abort "安装失败：未找到高通 AudioReach 音频服务（$HAL_BIN）。本模块仅支持高通 AudioReach 平台（不支持联发科/麒麟/Exynos/老 QDSP6）。"
+    abort_with_diag "安装失败：未找到高通 AudioReach 音频服务（$HAL_BIN）。本模块目前仅支持 AIDL 版高通 AudioReach 平台（部分 8 Gen 2/3 机型使用 HIDL 音频服务，暂未适配）。"
 [ -r "$GSL_SO" ] ||
-    abort "安装失败：缺少高通 AudioReach 运行库 $GSL_SO，当前系统架构不受支持。"
+    abort_with_diag "安装失败：缺少高通 AudioReach 运行库 $GSL_SO，当前系统架构暂不受支持。"
 [ -r "$ACDB_SO" ] ||
-    abort "安装失败：缺少高通 AudioReach 运行库 $ACDB_SO，当前系统架构不受支持。"
+    abort_with_diag "安装失败：缺少高通 AudioReach 运行库 $ACDB_SO，当前系统架构暂不受支持。"
 [ -r "$PAL_SO" ] ||
-    abort "安装失败：缺少高通 AudioReach 运行库 $PAL_SO，当前系统架构不受支持。"
+    abort_with_diag "安装失败：缺少高通 AudioReach 运行库 $PAL_SO，当前系统架构暂不受支持。"
 grep -a -q 'acdb_ioctl' "$GSL_SO" 2>/dev/null ||
-    abort "安装失败：在 $GSL_SO 中未找到 acdb_ioctl 符号，无法安装 HAL Hook。"
+    abort_with_diag "安装失败：在 $GSL_SO 中未找到 acdb_ioctl 符号，无法安装 HAL Hook。"
 grep -a -q 'acdb_ioctl' "$ACDB_SO" 2>/dev/null ||
-    abort "安装失败：在 $ACDB_SO 中未找到 acdb_ioctl 符号，无法安装 HAL Hook。"
+    abort_with_diag "安装失败：在 $ACDB_SO 中未找到 acdb_ioctl 符号，无法安装 HAL Hook。"
 ui_print "- 音频栈校验：已确认高通 AudioReach 服务及 acdb_ioctl Hook 目标"
 
 # 4. 解压模块文件（需要先解压以调用 acdb_fast_patcher 进行能力解析）
@@ -74,23 +304,7 @@ PATCHER="$MODPATH/bin/acdb_fast_patcher"
 chmod 0755 "$PATCHER" "$MODPATH/bin/fastdolbyd"
 
 # 5. 自动发现包含外放 Dolby DAP + 后级 MFC 的 ACDB 文件
-kv() { printf '%s\n' "$INSPECT" | sed -n "s/^$1=//p" | head -n 1; }
-kv_from() { printf '%s\n' "$1" | sed -n "s/^$2=//p" | head -n 1; }
-
-translate_inspect_err() {
-    case "$1" in
-        no_speaker_dolby_dap)    echo "未找到外放杜比 DAP 模块（0x100108DB）" ;;
-        no_speaker_ll_graph)     echo "未找到外放低延迟（LL / 0xA100000E）图" ;;
-        bad_speaker_ll_group)    echo "外放 LL 图（0xA100000E）结构不符合预期" ;;
-        unsupported_ll_topology) echo "外放 LL 快轨图拓扑不是标准 4 子图结构，暂不支持" ;;
-        no_speaker_mfc)          echo "未找到杜比后级 MFC（0x07001015）声道配置模块" ;;
-        malformed_sgit)       echo "ACDB 的 SGIT 区块格式异常" ;;
-        missing_chunk_*)      echo "ACDB 缺少必要区块 ${1#missing_chunk_}" ;;
-        invalid)              echo "不是有效的 ACDB 文件" ;;
-        ''|none)              echo "未知原因" ;;
-        *)                    echo "$1" ;;
-    esac
-}
+kv() { kv_from "$INSPECT" "$1"; }
 
 STOCK_ACDB=""
 INSPECT=""
@@ -135,19 +349,19 @@ rm -f "$CAND_LIST"
 
 if [ -z "$STOCK_ACDB" ]; then
     if [ "$SCANNED_N" -eq 0 ]; then
-        abort "安装失败：在 /odm/etc/acdbdata 与 /vendor/etc/acdbdata 下未找到任何 .acdb 校准文件，当前设备不受支持。"
+        abort_with_diag "安装失败：在 /odm/etc/acdbdata 与 /vendor/etc/acdbdata 下未找到任何 .acdb 校准文件，当前设备不受支持。"
     fi
     ui_print "! 已扫描 ${SCANNED_N} 个 ACDB 文件，均不符合外放杜比要求："
     printf '%b' "$REJECT_LOG" | while IFS= read -r line; do
         [ -n "$line" ] && ui_print "$line"
     done
-    abort "安装失败：未找到同时包含外放杜比 DAP（0x100108DB）与后级 MFC 的 ACDB 文件，当前设备暂不支持。"
+    abort_with_diag "安装失败：未找到同时包含外放杜比 DAP（0x100108DB）与后级 MFC 的 ACDB 文件，当前设备暂不支持。"
 fi
 
 ACDB_REL="${STOCK_ACDB#/}"
 case "$ACDB_REL" in
     odm/*|vendor/*) ;;
-    *) abort "安装失败：检测到不受支持的 ACDB 路径「$STOCK_ACDB」（仅支持 /odm/* 或 /vendor/*）。" ;;
+    *) abort_with_diag "安装失败：检测到不受支持的 ACDB 路径「$STOCK_ACDB」（仅支持 /odm/* 或 /vendor/*）。" ;;
 esac
 
 SPK_CH=$(kv speaker_channels)
@@ -160,7 +374,7 @@ ULL_N=$(kv ull_instances)
 MATRIX=$(kv matrix_2to4)
 case "$SPK_CH" in
     1|2|3|4) ;;
-    *) abort "安装失败：从 ACDB 解析到的外放声道数异常（值：${SPK_CH:-空}，仅支持 1～4 声道）。" ;;
+    *) abort_with_diag "安装失败：从 ACDB 解析到的外放声道数异常（值：${SPK_CH:-空}，仅支持 1～4 声道）。" ;;
 esac
 HAS_ULL=0
 [ "${ULL_N:-0}" -gt 0 ] 2>/dev/null && HAS_ULL=1
@@ -175,27 +389,10 @@ ui_print "- 外放参数：${SPK_CH} 声道 / ${SPK_SR}Hz / ${SPK_BITS}bit（杜
 ui_print "- 快轨拓扑：LL（FAST|PRIMARY）实例=${LL_N}（devpp=${LL_DEVPP}），ULL（FAST|RAW）实例=${ULL_N:-0}"
 
 # 5b. 与 PAL resourcemanager XML 交叉校验外放声道数（非致命提示）
-#     优先读取 /odm 覆盖配置，其次读取当前芯片平台 SKU 下的 /vendor 配置。
-PLAT=$(getprop ro.board.platform)
-spk_xml_channels() {
-    awk '/<out-device>/{ind=1;spk=0;uc=0;ch=""}
-        ind&&/<id>PAL_DEVICE_OUT_SPEAKER<\/id>/{spk=1}
-        ind&&/<usecase>/{uc=1}
-        ind&&spk&&!uc&&ch==""&&/<channels>/{s=$0;gsub(/[^0-9]/,"",s);ch=s}
-        /<\/out-device>/{if(spk&&ch!=""){print ch;exit} ind=0}' "$1" 2>/dev/null
-}
-XML_CH=""
-XML_SRC=""
-for x in $(find /odm/etc -maxdepth 4 -type f -name 'resourcemanager*.xml' 2>/dev/null | sort) \
-         $(find "/vendor/etc/audio/sku_$PLAT" -maxdepth 1 -type f -name 'resourcemanager*.xml' 2>/dev/null | sort); do
-    c=$(spk_xml_channels "$x")
-    if [ -n "$c" ]; then
-        XML_CH="$c"
-        XML_SRC="$x"
-        break
-    fi
-done
-if [ -z "$XML_CH" ]; then
+XML_PAIR=$(find_xml_speaker_ch)
+XML_CH="${XML_PAIR%%|*}"
+XML_SRC="${XML_PAIR#*|}"
+if [ -z "$XML_PAIR" ]; then
     ui_print "- 声道交叉校验：ACDB=${SPK_CH} 声道，XML 未找到外放定义（已忽略）"
 elif [ "$XML_CH" = "$SPK_CH" ]; then
     ui_print "- 声道交叉校验：ACDB=${SPK_CH} 声道，XML=${XML_CH} 声道（一致，来源 ${XML_SRC##*/}）"
@@ -229,10 +426,10 @@ TRACK_DESC="LL"
 [ "$HAS_ULL" = "1" ] && TRACK_DESC="LL + ULL"
 ui_print "- 正在修补 ${STOCK_ACDB##*/}（挂入外放 ${TRACK_DESC} 杜比快轨，独立挂载模式）..."
 "$PATCHER" patch "$PATCH_INPUT" "$OUT_ACDB" >&2 ||
-    abort "安装失败：修补 ACDB 文件 $PATCH_INPUT 失败，请查看上方错误输出。"
+    abort_with_diag "安装失败：修补 ACDB 文件 $PATCH_INPUT 失败，请查看上方错误输出。"
 ACDB_STATE=$("$PATCHER" check "$OUT_ACDB" 2>&1)
 [ "$ACDB_STATE" = "patched" ] ||
-    abort "安装失败：修补后的 ACDB 自检未通过（状态：${ACDB_STATE:-空}）。"
+    abort_with_diag "安装失败：修补后的 ACDB 自检未通过（状态：${ACDB_STATE:-空}）。"
 ui_print "- ACDB 自检：通过（patched）"
 
 # 7. 运行时服务在线探测（IDms / IPAL / 音量 / 杜比开关）
@@ -253,6 +450,7 @@ translate_dms_err() {
     esac
 }
 
+PROBE=""
 if [ "$(getprop sys.boot_completed)" = "1" ]; then
     PROBE=$("$MODPATH/bin/fastdolbyd" probe-dms 2>&1)
     json_val() {
@@ -268,10 +466,10 @@ if [ "$(getprop sys.boot_completed)" = "1" ]; then
 
     if [ "$DMS_OK" != "true" ]; then
         DMS_ERR_CN=$(translate_dms_err "$DMS_ERR")
-        abort "安装失败：杜比 DMS 实时探测未通过（${DMS_ERR_CN}，错误码：${DMS_ERR:-unknown}）。请确认当前系统内置并启用了杜比全景声（DAX3）。"
+        abort_with_diag "安装失败：杜比 DMS 实时探测未通过（${DMS_ERR_CN}，错误码：${DMS_ERR:-unknown}）。请确认当前系统内置并启用了杜比全景声（DAX3）。"
     fi
     [ "$PAL_OK" = "true" ] ||
-        abort "安装失败：高通 IPAL 服务不可用（vendor.qti.hardware.pal.IPAL/default），无法向 DSP 同步调音参数。"
+        abort_with_diag "安装失败：高通 IPAL 服务不可用（vendor.qti.hardware.pal.IPAL/default），无法向 DSP 同步调音参数。"
 
     VOL_TAG="正常"
     if [ "$VOL_OK" != "true" ]; then
