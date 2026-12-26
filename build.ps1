@@ -9,7 +9,7 @@ $ReadElf = Join-Path $NdkBin 'llvm-readelf.exe'
 $BuildTmp = Join-Path $Root 'build\tmp'
 $ModDir = Join-Path $Root 'module'
 $DistDir = Join-Path $Root 'dist'
-$ZipPath = Join-Path $DistDir 'GameSpeakerDolby-v1.2.3-ksu.zip'
+$ZipPath = Join-Path $DistDir 'GameSpeakerDolby-v1.3.0-ksu.zip'
 
 New-Item -ItemType Directory -Force -Path $BuildTmp | Out-Null
 New-Item -ItemType Directory -Force -Path (Join-Path $ModDir 'bin') | Out-Null
@@ -19,13 +19,13 @@ New-Item -ItemType Directory -Force -Path $DistDir | Out-Null
 $env:TEMP = $BuildTmp
 $env:TMP = $BuildTmp
 
-Write-Host '[1/4] Building acdb_fast_patcher...'
+Write-Host '[1/5] Building acdb_fast_patcher...'
 & $Clang -O2 -Wall -Wextra -fstack-protector-strong `
     -o (Join-Path $ModDir 'bin\acdb_fast_patcher') `
     (Join-Path $Root 'native\acdb_fast_patcher.c')
 if ($LASTEXITCODE -ne 0) { throw 'Failed to build acdb_fast_patcher' }
 
-Write-Host '[2/4] Building libfastdolby_hal_zn.so...'
+Write-Host '[2/5] Building libfastdolby_hal_zn.so...'
 & $ClangPP -std=c++17 -shared -fPIC -O2 -Wall -Wextra -fstack-protector-strong `
     -static-libstdc++ '-Wl,-z,relro,-z,now' `
     -o (Join-Path $ModDir 'zn\lib64\libfastdolby_hal_zn.so') `
@@ -36,7 +36,7 @@ if ($LASTEXITCODE -ne 0) { throw 'Failed to build libfastdolby_hal_zn.so' }
 $znCheck = & $ReadElf -s -W (Join-Path $ModDir 'zn\lib64\libfastdolby_hal_zn.so') | Select-String 'zn_module'
 if (-not $znCheck) { throw 'Missing zn_module export in libfastdolby_hal_zn.so' }
 
-Write-Host '[3/4] Building fastdolbyd...'
+Write-Host '[3/5] Building fastdolbyd...'
 & $ClangPP -std=c++17 -O2 -Wall -Wextra -fstack-protector-strong `
     -static-libstdc++ '-Wl,-z,relro,-z,now' `
     -o (Join-Path $ModDir 'bin\fastdolbyd') `
@@ -44,7 +44,24 @@ Write-Host '[3/4] Building fastdolbyd...'
     -lbinder_ndk -ldl -llog
 if ($LASTEXITCODE -ne 0) { throw 'Failed to build fastdolbyd' }
 
-Write-Host '[4/4] Packaging KernelSU module zip (LF line endings check)...'
+Write-Host '[4/5] Checking WebUI JS syntax and DOM references...'
+$NodeExe = $null
+$nodeCmd = Get-Command node -ErrorAction SilentlyContinue
+if ($nodeCmd) {
+    $NodeExe = $nodeCmd.Source
+} else {
+    $nodeFallback = 'C:\Users\Bronya\.dsh\dsh-runtimes\dsh-primary-runtime\dependencies\node\bin\node.exe'
+    if (Test-Path $nodeFallback) { $NodeExe = $nodeFallback }
+}
+if (-not $NodeExe) { throw 'node executable not found for WebUI checks' }
+
+& $NodeExe --check (Join-Path $ModDir 'webroot\app.js')
+if ($LASTEXITCODE -ne 0) { throw 'WebUI app.js syntax check failed' }
+
+& $NodeExe (Join-Path $Root 'tests\test_webui_dom.js')
+if ($LASTEXITCODE -ne 0) { throw 'WebUI DOM check failed' }
+
+Write-Host '[5/5] Packaging KernelSU module zip (LF line endings check)...'
 if (Test-Path $ZipPath) { Remove-Item -Force $ZipPath }
 
 # Use Python zipfile to guarantee POSIX forward slashes in archive entries.

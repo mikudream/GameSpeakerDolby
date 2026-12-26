@@ -27,6 +27,17 @@
           <span class="slider"></span>
         </label>
       </div>
+      <div class="divider"></div>
+      <div class="control-row">
+        <div>
+          <div class="label">音频线程实时调度 (RT)</div>
+          <div id="sub-rt" class="desc">默认关闭；开启后仅在同步活跃时提升音频线程优先级</div>
+        </div>
+        <label class="switch">
+          <input type="checkbox" id="toggle-rt" />
+          <span class="slider"></span>
+        </label>
+      </div>
       <div class="btn-row">
         <button id="btn-resync" class="btn btn-primary">立即重新同步</button>
         <button id="btn-refresh" class="btn btn-secondary">刷新状态</button>
@@ -68,6 +79,10 @@
 
     <section class="card hash-card">
       <div class="hash-row">
+        <span class="stat-label">调音来源</span>
+        <span id="val-tuning-src" class="tuning-src">检测中...</span>
+      </div>
+      <div class="hash-row">
         <span class="stat-label">当前调音指纹 (DMS)</span>
         <code id="val-hash">-</code>
       </div>
@@ -76,6 +91,27 @@
         <code id="val-applied-hash">-</code>
       </div>
       <div id="err-box" class="err-box hidden"></div>
+    </section>
+
+    <section class="card diag-card">
+      <div class="diag-header">
+        <div>
+          <div class="label">运行诊断</div>
+          <div class="desc">安装后一键自检挂载状态、快轨通路、调音来源与冲突模块</div>
+        </div>
+        <span id="diag-badge" class="badge badge-idle">未检测</span>
+      </div>
+      <ul id="diag-checks" class="diag-list">
+        <li class="diag-empty">正在等待首次自动诊断...</li>
+      </ul>
+      <div class="btn-row">
+        <button id="btn-diag" class="btn btn-primary">运行诊断</button>
+        <button id="btn-copy-diag" class="btn btn-secondary">复制诊断报告</button>
+      </div>
+      <details class="diag-details">
+        <summary>查看诊断纯文本报告</summary>
+        <pre id="diag-report">尚未运行诊断</pre>
+      </details>
     </section>
 
     <details class="card raw-card">

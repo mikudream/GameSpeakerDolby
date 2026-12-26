@@ -263,7 +263,7 @@ print_compat_diag() {
     D_REASON="$1"
     ui_print "!"
     ui_print "! 安装条件未满足，正在收集小米骁龙设备兼容性诊断信息（不含隐私数据）..."
-    ui_print "========== GameSpeakerDolby 兼容性诊断 (v1.2.3) =========="
+    ui_print "========== GameSpeakerDolby 兼容性诊断 (v1.3.0) =========="
     ui_print "失败原因：${D_REASON}"
     OS_STR="${MIOS:-${MIUI:-未知}}"
     ui_print "设备：${MODEL:-未知} (${DEV:-未知}) | 品牌：${BRAND:-未知} | 系统：${OS_STR} (${INC_VER:-未知}) / Android ${AND_VER:-?} (SDK ${AND_SDK:-?})"
@@ -609,6 +609,16 @@ for TD in /data/adb/modules/*; do
     if find "$TD" -maxdepth 6 -type f -name "$ACDB_BASE" 2>/dev/null | grep -q .; then
         ui_print "! 警告：检测到其他修改 ${ACDB_BASE} 的模块：$TNAME（$ID），可能存在挂载覆盖冲突！"
     fi
+    HAS_AAUDIO=0
+    HAS_PRIMARY_XML=0
+    if find "$TD" -maxdepth 6 -type f -name 'libaaudio_internal*.so' 2>/dev/null | grep -q .; then
+        HAS_AAUDIO=1
+        ui_print "! 警告：检测到模块 $TNAME（$ID）替换了 libaaudio_internal*.so，可能解锁 MMAP_NOIRQ 并绕过外放杜比！"
+    fi
+    if find "$TD" -maxdepth 6 -type f -name 'audio_module_config_primary.xml' 2>/dev/null | grep -q .; then
+        HAS_PRIMARY_XML=1
+        ui_print "! 警告：检测到模块 $TNAME（$ID）修改了 audio_module_config_primary.xml，可能剥离 FAST/RAW 快轨！"
+    fi
     if find "$TD" -maxdepth 6 -type f \( -name 'dax-*.xml' -o -name 'dax_default*' \) 2>/dev/null | grep -q .; then
         if [ -z "$TUNING_FOUND" ]; then
             TUNING_FOUND="$TNAME（$ID）"
@@ -616,7 +626,7 @@ for TD in /data/adb/modules/*; do
             TUNING_FOUND="$TUNING_FOUND、$TNAME（$ID）"
         fi
     fi
-    if [ "$ID" = "hyperaudio" ]; then
+    if [ "$ID" = "hyperaudio" ] && [ "$HAS_AAUDIO" = "0" ] && [ "$HAS_PRIMARY_XML" = "0" ]; then
         ui_print "! 提示：检测到 HyperAudio，请勿将外放游戏加入其「剥离 FAST」或「AAudio MMAP 解锁」名单。"
     fi
 done

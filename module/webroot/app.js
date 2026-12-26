@@ -1,6 +1,8 @@
 (function () {
   const BIN = "/data/adb/modules/GameSpeakerDolby/bin/fastdolbyd";
   let busy = false;
+  let diagBusy = false;
+  let lastDiagReport = "";
   let timer = null;
 
   const $ = (id) => document.getElementById(id);
@@ -52,6 +54,11 @@
     badge.className = "badge " + cls;
 
     $("toggle-enabled").checked = !!st.enabled;
+    $("toggle-rt").checked = !!st.rt_enabled;
+    $("sub-rt").textContent = st.rt_enabled
+      ? ("已启用 · 当前提升 " + (st.rt_active_count ?? 0) + " 线程" +
+         ((st.rt_failed_count ?? 0) > 0 ? (" · 失败 " + st.rt_failed_count) : ""))
+      : "默认关闭；开启后仅在同步活跃时提升音频线程优先级";
     $("val-hal").textContent = st.hal_hook_ready ? "已挂载" : "未挂载";
     $("sub-hal").textContent = "PID " + (st.hal_pid || "-");
     $("val-acdb").textContent = st.acdb_ok ? "已就绪" : "异常";
@@ -86,12 +93,129 @@
     $("raw-json").textContent = JSON.stringify(st, null, 2);
   }
 
+  function diagLevelMeta(lv) {
+    if (lv === "ok") return ["正常", "badge-ok"];
+    if (lv === "warn") return ["存在提醒", "badge-warn"];
+    if (lv === "err") return ["发现异常", "badge-err"];
+    return ["未知", "badge-idle"];
+  }
+
+  function renderDiagnose(d) {
+    const [badgeTxt, badgeCls] = diagLevelMeta(d.summary_level);
+    const badge = $("diag-badge");
+    badge.textContent = badgeTxt;
+    badge.className = "badge " + badgeCls;
+
+    $("val-tuning-src").textContent = d.tuning_source || "系统自带杜比调音";
+
+    const list = $("diag-checks");
+    list.innerHTML = "";
+    const checks = Array.isArray(d.checks) ? d.checks : [];
+    if (checks.length === 0) {
+      const li = document.createElement("li");
+      li.className = "diag-empty";
+      li.textContent = "未返回诊断项";
+      list.appendChild(li);
+    } else {
+      for (const item of checks) {
+        const li = document.createElement("li");
+        li.className = "diag-item";
+
+        const dot = document.createElement("span");
+        const lv = (item.level === "ok" || item.level === "warn" || item.level === "err") ? item.level : "idle";
+        dot.className = "diag-dot diag-dot-" + lv;
+
+        const body = document.createElement("div");
+        body.className = "diag-body";
+
+        const lbl = document.createElement("div");
+        lbl.className = "diag-label";
+        lbl.textContent = item.label || item.id || "检查项";
+
+        const detail = document.createElement("div");
+        detail.className = "diag-detail";
+        detail.textContent = item.detail || "";
+
+        body.appendChild(lbl);
+        body.appendChild(detail);
+        li.appendChild(dot);
+        li.appendChild(body);
+        list.appendChild(li);
+      }
+    }
+
+    lastDiagReport = d.report || "";
+    $("diag-report").textContent = lastDiagReport || "无纯文本报告";
+  }
+
+  async function runDiagnose() {
+    if (diagBusy) return;
+    diagBusy = true;
+    const btn = $("btn-diag");
+    btn.disabled = true;
+    btn.textContent = "诊断中...";
+    try {
+      const res = await ksuExec(BIN + " diagnose --json --oneline");
+      if (res.stdout && res.stdout.trim().startsWith("{")) {
+        renderDiagnose(JSON.parse(res.stdout));
+      } else {
+        const badge = $("diag-badge");
+        badge.textContent = "诊断失败";
+        badge.className = "badge badge-err";
+        $("diag-report").textContent = res.stderr || res.stdout || ("exit " + res.errno);
+      }
+    } catch (e) {
+      const badge = $("diag-badge");
+      badge.textContent = "诊断失败";
+      badge.className = "badge badge-err";
+      $("diag-report").textContent = String(e.message || e);
+    } finally {
+      diagBusy = false;
+      btn.disabled = false;
+      btn.textContent = "运行诊断";
+    }
+  }
+
+  function fallbackCopy(text) {
+    const ta = document.createElement("textarea");
+    ta.value = text;
+    ta.setAttribute("readonly", "readonly");
+    ta.style.position = "fixed";
+    ta.style.left = "-9999px";
+    document.body.appendChild(ta);
+    ta.select();
+    let ok = false;
+    try { ok = document.execCommand("copy"); } catch (_) { ok = false; }
+    document.body.removeChild(ta);
+    return ok;
+  }
+
+  async function copyDiagReport() {
+    const text = lastDiagReport || $("diag-report").textContent || "";
+    if (!text) return;
+    const btn = $("btn-copy-diag");
+    let ok = false;
+    if (navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
+      try {
+        await navigator.clipboard.writeText(text);
+        ok = true;
+      } catch (_) {
+        ok = fallbackCopy(text);
+      }
+    } else {
+      ok = fallbackCopy(text);
+    }
+    btn.textContent = ok ? "已复制" : "复制失败";
+    setTimeout(() => { btn.textContent = "复制诊断报告"; }, 1800);
+  }
+
   async function runAction(arg) {
     if (busy) return;
     busy = true;
     $("btn-resync").disabled = true;
     $("btn-refresh").disabled = true;
     $("toggle-enabled").disabled = true;
+    $("toggle-rt").disabled = true;
     try {
       const res = await ksuExec(BIN + " " + arg + " --oneline");
       if (res.stdout && res.stdout.trim().startsWith("{")) {
@@ -108,16 +232,22 @@
       $("btn-resync").disabled = false;
       $("btn-refresh").disabled = false;
       $("toggle-enabled").disabled = false;
+      $("toggle-rt").disabled = false;
     }
   }
 
   $("toggle-enabled").addEventListener("change", (ev) => {
     runAction(ev.target.checked ? "enable" : "disable");
   });
+  $("toggle-rt").addEventListener("change", (ev) => {
+    runAction(ev.target.checked ? "rt-enable" : "rt-disable");
+  });
   $("btn-resync").addEventListener("click", () => runAction("resync"));
   $("btn-refresh").addEventListener("click", () => runAction("status"));
+  $("btn-diag").addEventListener("click", () => runDiagnose());
+  $("btn-copy-diag").addEventListener("click", () => copyDiagReport());
 
-  runAction("status");
+  runAction("status").finally(() => { runDiagnose(); });
   timer = setInterval(() => {
     if (!document.hidden && !busy) runAction("status");
   }, 3000);

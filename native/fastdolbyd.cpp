@@ -14,20 +14,26 @@
  *   fastdolbyd enable
  *   fastdolbyd disable
  *   fastdolbyd resync
+ *   fastdolbyd rt-enable
+ *   fastdolbyd rt-disable
+ *   fastdolbyd diagnose [--json] [--oneline]
  */
 
 #include <android/binder_ibinder.h>
 #include <android/binder_parcel.h>
 #include <android/binder_status.h>
 #include <android/log.h>
+#include <dirent.h>
 #include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <sched.h>
 #include <signal.h>
 #include <sys/file.h>
 #include <sys/stat.h>
 #include <sys/system_properties.h>
 #include <sys/types.h>
+#include <sys/utsname.h>
 #include <unistd.h>
 
 #include <algorithm>
@@ -37,7 +43,9 @@
 #include <cstdlib>
 #include <cstring>
 #include <map>
+#include <set>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 #define LOG_TAG "SpeakerFastDolbyD"
@@ -46,14 +54,20 @@
 
 namespace {
 
+constexpr const char *kVersionStr     = "1.3.0";
 constexpr const char *kCfgDir         = "/data/adb/GameSpeakerDolby";
 constexpr const char *kEnabledFile    = "/data/adb/GameSpeakerDolby/enabled";
+constexpr const char *kRtSchedFile    = "/data/adb/GameSpeakerDolby/rt_sched";
 constexpr const char *kRunDir         = "/dev/.GameSpeakerDolby";
 constexpr const char *kStatusFile     = "/dev/.GameSpeakerDolby/status.json";
 constexpr const char *kStatusTmp      = "/dev/.GameSpeakerDolby/status.json.tmp";
+constexpr const char *kMountLogFile   = "/dev/.GameSpeakerDolby/mount.log";
 constexpr const char *kLockFile       = "/dev/.GameSpeakerDolby/daemon.lock";
 constexpr const char *kPidFile        = "/dev/.GameSpeakerDolby/daemon.pid";
+constexpr const char *kModulesRoot    = "/data/adb/modules";
 constexpr const char *kModRoot        = "/data/adb/modules/GameSpeakerDolby";
+constexpr const char *kModPropFile    = "/data/adb/modules/GameSpeakerDolby/module.prop";
+constexpr const char *kModPropTmp     = "/data/adb/modules/GameSpeakerDolby/module.prop.tmp";
 constexpr const char *kDeviceConf     = "/data/adb/GameSpeakerDolby/device.conf";
 constexpr const char *kDefaultAcdbRel = "odm/etc/acdbdata/Mi/Mi_acdb_cal.acdb";
 constexpr const char *kRequestProp    = "vendor.audio.fastdolby.request";
@@ -272,6 +286,18 @@ bool write_enabled(bool en) {
     mkdir(kCfgDir, 0755);
     std::string tmp = std::string(kEnabledFile) + ".tmp";
     return write_file_atomic(kEnabledFile, tmp.c_str(), en ? "1\n" : "0\n", 0644);
+}
+
+bool is_rt_enabled() {
+    std::string s = read_text_file(kRtSchedFile);
+    if (s.empty()) return false; /* default disabled */
+    return s[0] == '1';
+}
+
+bool write_rt_enabled(bool en) {
+    mkdir(kCfgDir, 0755);
+    std::string tmp = std::string(kRtSchedFile) + ".tmp";
+    return write_file_atomic(kRtSchedFile, tmp.c_str(), en ? "1\n" : "0\n", 0644);
 }
 
 std::string run_cmd_line(const char *cmd) {
@@ -550,6 +576,17 @@ bool get_speaker_dolby_vol(int32_t *out_q12_4, float *out_db) {
     return true;
 }
 
+struct FlingerThreadInfo {
+    std::string name;
+    std::string flags;
+    bool standby = true;
+    bool is_primary = false;
+    bool is_fast = false;
+    bool is_raw = false;
+    bool is_mmap = false;
+    int active_tracks = 0;
+};
+
 struct FlingerState {
     std::string route = "unknown";
     bool idle = true;
@@ -559,18 +596,57 @@ struct FlingerState {
     bool ull_media = false;
     bool ull_ring_or_call = false;
     bool ull_non_media_active = false;
+    std::set<int> active_media_pids;
+    std::vector<FlingerThreadInfo> threads;
+    bool primary_seen = false;
+    bool primary_has_fast = false;
+    bool has_mmap_thread = false;
+    bool mmap_active = false;
 };
 
-/* Parse AudioFlinger once for both route and active fast-thread track stream types. */
+/* Parse AudioFlinger once for route, active fast-thread stream types, active media PIDs, and thread summary. */
 FlingerState inspect_audio_flinger() {
     FlingerState fs;
     FILE *p = popen("dumpsys -t 2 media.audio_flinger 2>/dev/null", "r");
     if (!p) return fs;
 
     char line[1024];
-    bool in_out = false, active = false, is_ll = false, is_ull = false, in_tracks = false;
+    bool in_out = false, active = false, is_ll = false, is_ull = false;
+    bool in_tracks = false, in_stream_out = false;
     bool saw_any = false, saw_speaker = false, saw_other = false;
     bool th_media = false, th_ring_call = false, th_non_media = false;
+    FlingerThreadInfo cur_th;
+
+    auto parse_flags_line = [&](const char *ln) {
+        if (strstr(ln, "AUDIO_OUTPUT_FLAG_PRIMARY")) cur_th.is_primary = true;
+        if (strstr(ln, "AUDIO_OUTPUT_FLAG_FAST")) cur_th.is_fast = true;
+        if (strstr(ln, "AUDIO_OUTPUT_FLAG_RAW")) cur_th.is_raw = true;
+        if (strstr(ln, "AUDIO_OUTPUT_FLAG_MMAP_NOIRQ")) cur_th.is_mmap = true;
+        if (cur_th.is_fast && cur_th.is_raw) {
+            is_ull = true;
+            is_ll = false;
+        } else if (cur_th.is_fast) {
+            is_ll = true;
+            is_ull = false;
+        }
+        const char *fl_pos = strstr(ln, "flags ");
+        if (fl_pos && cur_th.flags.empty()) {
+            std::string fstr = fl_pos + 6;
+            while (!fstr.empty() && (fstr.back() == '\n' || fstr.back() == '\r' || fstr.back() == ' ')) {
+                fstr.pop_back();
+            }
+            if (fstr.size() > 160) fstr.resize(160);
+            cur_th.flags = std::move(fstr);
+        } else if (cur_th.flags.empty() && strstr(ln, "AUDIO_OUTPUT_FLAG_")) {
+            const char *lp = strchr(ln, '(');
+            std::string fstr = lp ? lp : ln;
+            while (!fstr.empty() && (fstr.back() == '\n' || fstr.back() == '\r' || fstr.back() == ' ')) {
+                fstr.pop_back();
+            }
+            if (fstr.size() > 160) fstr.resize(160);
+            cur_th.flags = std::move(fstr);
+        }
+    };
 
     auto flush_thread = [&]() {
         if (!in_out) return;
@@ -583,11 +659,28 @@ FlingerState inspect_audio_flinger() {
             if (th_ring_call) fs.ll_ring_or_call = true;
             if (th_non_media) fs.ll_non_media_active = true;
         }
+        if (cur_th.name.find("AudioMmap") != std::string::npos ||
+            cur_th.name.find("MmapOut") != std::string::npos) {
+            cur_th.is_mmap = true;
+        }
+        if (cur_th.is_primary) {
+            fs.primary_seen = true;
+            if (cur_th.is_fast) fs.primary_has_fast = true;
+        }
+        if (cur_th.is_mmap) {
+            fs.has_mmap_thread = true;
+            if (!cur_th.standby || cur_th.active_tracks > 0) fs.mmap_active = true;
+        }
+        if (!cur_th.name.empty() || !cur_th.flags.empty()) {
+            fs.threads.push_back(std::move(cur_th));
+        }
+        cur_th = FlingerThreadInfo{};
         in_out = false;
         active = false;
         is_ll = false;
         is_ull = false;
         in_tracks = false;
+        in_stream_out = false;
         th_media = false;
         th_ring_call = false;
         th_non_media = false;
@@ -597,6 +690,15 @@ FlingerState inspect_audio_flinger() {
         if (strncmp(line, "Output thread ", 14) == 0) {
             flush_thread();
             in_out = true;
+            const char *np = strstr(line, "name ");
+            if (np) {
+                np += 5;
+                size_t len = 0;
+                while (np[len] && np[len] != ',' && np[len] != '\n' && np[len] != '\r' && np[len] != ' ') {
+                    len++;
+                }
+                cur_th.name.assign(np, len);
+            }
             continue;
         }
         if (strncmp(line, "Input thread ", 13) == 0 ||
@@ -609,7 +711,10 @@ FlingerState inspect_audio_flinger() {
 
         if (strstr(line, "Standby: no")) {
             active = true;
+            cur_th.standby = false;
             saw_any = true;
+        } else if (strstr(line, "Standby: yes")) {
+            cur_th.standby = true;
         } else if (active && strstr(line, "Output devices:")) {
             if (strstr(line, "AUDIO_DEVICE_OUT_SPEAKER") &&
                 !strstr(line, "HEADSET") && !strstr(line, "HEADPHONE") &&
@@ -618,16 +723,12 @@ FlingerState inspect_audio_flinger() {
             } else {
                 saw_other = true;
             }
-        } else if (strstr(line, "AudioStreamOut:") && strstr(line, "AUDIO_OUTPUT_FLAG_FAST")) {
-            if (strstr(line, "AUDIO_OUTPUT_FLAG_RAW")) {
-                is_ull = true;
-                is_ll = false;
-            } else {
-                is_ll = true;
-                is_ull = false;
-            }
+        } else if (strstr(line, "AudioStreamOut:")) {
+            in_stream_out = true;
+            parse_flags_line(line);
         } else if (strstr(line, "Tracks of which ")) {
             in_tracks = true;
+            in_stream_out = false;
             continue;
         } else if (in_tracks) {
             if (line[0] == '\n' || line[0] == '\r' ||
@@ -638,9 +739,21 @@ FlingerState inspect_audio_flinger() {
                 continue;
             }
             if (strstr(line, "Client(pid/uid)")) continue;
-            if (!strstr(line, " yes ")) continue;
+            const char *yesp = strstr(line, " yes ");
+            if (!yesp) continue;
+            cur_th.active_tracks++;
             const char *hx = strstr(line, " 0x");
             if (!hx) continue;
+            int track_pid = 0, track_uid = -1;
+            const char *sp = yesp + 5;
+            while (sp < hx && *sp == ' ') sp++;
+            if (sp < hx) {
+                int tp = 0, tu = -1;
+                if (sscanf(sp, "%d/%d", &tp, &tu) == 2) {
+                    track_pid = tp;
+                    track_uid = tu;
+                }
+            }
             unsigned int fl = 0, fmt = 0, chm = 0, usg = 0;
             int sr = 0, st = -1, ct = 0;
             if (sscanf(hx + 1, "0x%x %x %x %d %d %x %d",
@@ -648,10 +761,26 @@ FlingerState inspect_audio_flinger() {
                 bool is_media = (st == 3 || usg == 1u || usg == 0xEu);
                 bool is_ring_call = (st == 0 || st == 2 || st == 4 ||
                                      usg == 2u || usg == 4u || usg == 6u);
-                if (is_media) th_media = true;
+                if (is_media) {
+                    th_media = true;
+                    if (track_uid >= 10000 && track_pid > 0) {
+                        fs.active_media_pids.insert(track_pid);
+                    }
+                }
                 if (is_ring_call) th_ring_call = true;
                 if (!is_media && !is_ring_call) th_non_media = true;
             }
+        } else if (in_stream_out) {
+            if (line[0] == '\n' || line[0] == '\r' ||
+                strstr(line, "Effect Chains") || strstr(line, "FastMixer") ||
+                strstr(line, "AudioMixer tracks") || strstr(line, "Local log") ||
+                strstr(line, "Hal stream dump")) {
+                in_stream_out = false;
+            } else if (strstr(line, "AUDIO_OUTPUT_FLAG_") || strstr(line, "flags 0x")) {
+                parse_flags_line(line);
+            }
+        } else if (strstr(line, "AUDIO_OUTPUT_FLAG_")) {
+            parse_flags_line(line);
         }
     }
     flush_thread();
@@ -960,6 +1089,211 @@ bool pal_set_u32_array(AIBinder *pal, int32_t stream_type, uint32_t tag, uint32_
     return pal_custom_transact(pal, stream_type, buf, true, nullptr) == 0;
 }
 
+/* ---------- Optional SCHED_FIFO RT scheduler for audio threads ---------- */
+
+class RtScheduler {
+public:
+    int active_count() const { return static_cast<int>(owned_.size()); }
+    int failed_count() const { return failed_count_; }
+
+    void sync(bool want_active, int hal_pid, const std::set<int> &app_pids) {
+        failed_count_ = 0;
+        if (!want_active) {
+            restore_all();
+            return;
+        }
+        std::unordered_map<uint64_t, OwnedThread> next_owned;
+        if (hal_pid > 1) {
+            scan_process_threads(hal_pid, 20, match_hal_comm, next_owned);
+        }
+        for (int as_pid : find_pids_by_comm("audioserver")) {
+            scan_process_threads(as_pid, 16, match_audioserver_comm, next_owned);
+        }
+        for (int app_pid : app_pids) {
+            if (app_pid > 1) {
+                scan_process_threads(app_pid, 15, match_app_comm, next_owned);
+            }
+        }
+        for (const auto &kv : owned_) {
+            if (next_owned.find(kv.first) == next_owned.end()) {
+                restore_one(kv.second);
+            }
+        }
+        owned_.swap(next_owned);
+    }
+
+    void restore_all() {
+        for (const auto &kv : owned_) {
+            restore_one(kv.second);
+        }
+        owned_.clear();
+        failed_count_ = 0;
+    }
+
+private:
+    struct OwnedThread {
+        int pid = 0;
+        int tid = 0;
+        uint64_t start_ticks = 0;
+        int orig_policy = 0;
+        int orig_prio = 0;
+        int applied_prio = 0;
+    };
+
+    using CommMatcher = bool (*)(const std::string &);
+
+    static bool starts_with(const std::string &s, const char *prefix) {
+        return s.compare(0, strlen(prefix), prefix) == 0;
+    }
+
+    static bool match_hal_comm(const std::string &c) {
+        return starts_with(c, "low_latency") || starts_with(c, "raw_out") ||
+               starts_with(c, "mmap_no_irq") || starts_with(c, "deep_buffer") ||
+               starts_with(c, "AudioOut_") || starts_with(c, "AudioIn_") ||
+               starts_with(c, "out_") || starts_with(c, "agm_") ||
+               starts_with(c, "DAP");
+    }
+
+    static bool match_audioserver_comm(const std::string &c) {
+        return starts_with(c, "FastMixer") || starts_with(c, "AudioOut_") ||
+               starts_with(c, "AudioMix") || starts_with(c, "AAudio_");
+    }
+
+    static bool match_app_comm(const std::string &c) {
+        return starts_with(c, "AudioTrack") || starts_with(c, "AAudio_") ||
+               starts_with(c, "FMOD mixer") || starts_with(c, "FMOD stream") ||
+               starts_with(c, "Audio Mixer") || starts_with(c, "UnityAudio");
+    }
+
+    static uint64_t read_thread_start_ticks(int pid, int tid) {
+        char path[64];
+        snprintf(path, sizeof(path), "/proc/%d/task/%d/stat", pid, tid);
+        std::string txt = read_text_file(path);
+        if (txt.empty()) return 0;
+        size_t pos = txt.rfind(") ");
+        if (pos == std::string::npos) return 0;
+        pos += 2;
+        int idx = 0;
+        while (pos < txt.size()) {
+            while (pos < txt.size() && txt[pos] == ' ') pos++;
+            size_t end = pos;
+            while (end < txt.size() && txt[end] != ' ' && txt[end] != '\n') end++;
+            if (idx == 19) { /* field 22 (starttime) is 19th token after state (field 3) */
+                return strtoull(txt.c_str() + pos, nullptr, 10);
+            }
+            pos = end;
+            idx++;
+        }
+        return 0;
+    }
+
+    static std::string read_comm_file(const char *path) {
+        std::string s = read_text_file(path);
+        while (!s.empty() && (s.back() == '\n' || s.back() == '\r')) s.pop_back();
+        return s;
+    }
+
+    static std::vector<int> find_pids_by_comm(const char *target) {
+        std::vector<int> pids;
+        DIR *d = opendir("/proc");
+        if (!d) return pids;
+        while (struct dirent *de = readdir(d)) {
+            if (de->d_name[0] < '0' || de->d_name[0] > '9') continue;
+            char *endp = nullptr;
+            long pid = strtol(de->d_name, &endp, 10);
+            if (!endp || *endp != '\0' || pid <= 1) continue;
+            char cpath[64];
+            snprintf(cpath, sizeof(cpath), "/proc/%ld/comm", pid);
+            if (read_comm_file(cpath) == target) {
+                pids.push_back(static_cast<int>(pid));
+            }
+        }
+        closedir(d);
+        return pids;
+    }
+
+    static void restore_one(const OwnedThread &ot) {
+        if (read_thread_start_ticks(ot.pid, ot.tid) != ot.start_ticks) return;
+        int cur_pol = sched_getscheduler(ot.tid);
+        struct sched_param cur_sp{};
+        if (cur_pol != SCHED_FIFO || sched_getparam(ot.tid, &cur_sp) != 0) return;
+        if (cur_sp.sched_priority != ot.applied_prio) return;
+        struct sched_param orig_sp{};
+        orig_sp.sched_priority = ot.orig_prio;
+        sched_setscheduler(ot.tid, ot.orig_policy, &orig_sp);
+    }
+
+    void scan_process_threads(int pid, int target_prio, CommMatcher matcher,
+                              std::unordered_map<uint64_t, OwnedThread> &next_owned) {
+        char tdir[64];
+        snprintf(tdir, sizeof(tdir), "/proc/%d/task", pid);
+        DIR *d = opendir(tdir);
+        if (!d) return;
+        while (struct dirent *de = readdir(d)) {
+            if (de->d_name[0] < '0' || de->d_name[0] > '9') continue;
+            char *endp = nullptr;
+            long tid_l = strtol(de->d_name, &endp, 10);
+            if (!endp || *endp != '\0' || tid_l <= 0) continue;
+            int tid = static_cast<int>(tid_l);
+            char cpath[96];
+            snprintf(cpath, sizeof(cpath), "/proc/%d/task/%d/comm", pid, tid);
+            std::string comm = read_comm_file(cpath);
+            if (comm.empty() || !matcher(comm)) continue;
+
+            uint64_t ticks = read_thread_start_ticks(pid, tid);
+            if (ticks == 0) continue;
+            uint64_t key = (static_cast<uint64_t>(static_cast<uint32_t>(pid)) << 32) |
+                           static_cast<uint32_t>(tid);
+
+            int cur_pol = sched_getscheduler(tid);
+            struct sched_param cur_sp{};
+            if (cur_pol < 0 || sched_getparam(tid, &cur_sp) != 0) {
+                if (errno != ESRCH) failed_count_++;
+                continue;
+            }
+
+            auto it = owned_.find(key);
+            if (it != owned_.end() && it->second.start_ticks == ticks) {
+                if (cur_pol == SCHED_FIFO && cur_sp.sched_priority == it->second.applied_prio) {
+                    next_owned.emplace(key, it->second);
+                    continue;
+                }
+                if (cur_pol == SCHED_FIFO && cur_sp.sched_priority >= target_prio) {
+                    continue; /* externally elevated; relinquish ownership */
+                }
+            }
+
+            if (cur_pol == SCHED_FIFO && cur_sp.sched_priority >= target_prio) {
+                continue; /* never lower an already higher/equal SCHED_FIFO thread */
+            }
+
+            struct sched_param target_sp{};
+            target_sp.sched_priority = target_prio;
+            if (sched_setscheduler(tid, SCHED_FIFO, &target_sp) == 0) {
+                OwnedThread ot;
+                ot.pid = pid;
+                ot.tid = tid;
+                ot.start_ticks = ticks;
+                if (it != owned_.end() && it->second.start_ticks == ticks) {
+                    ot.orig_policy = it->second.orig_policy;
+                    ot.orig_prio = it->second.orig_prio;
+                } else {
+                    ot.orig_policy = cur_pol;
+                    ot.orig_prio = cur_sp.sched_priority;
+                }
+                ot.applied_prio = target_prio;
+                next_owned.emplace(key, ot);
+            } else if (errno != ESRCH) {
+                failed_count_++;
+            }
+        }
+        closedir(d);
+    }
+
+    std::unordered_map<uint64_t, OwnedThread> owned_;
+    int failed_count_ = 0;
+};
+
 /* ---------- Daemon state & JSON status ---------- */
 
 struct DaemonState {
@@ -967,6 +1301,7 @@ struct DaemonState {
     std::string last_error;
     std::string route = "unknown";
     bool enabled = true;
+    bool rt_enabled = false;
     bool dolby_active = false;
     bool acdb_ok = false;
     bool pal_online = false;
@@ -986,24 +1321,43 @@ struct DaemonState {
     uint32_t misound_prev = 0;
     uint64_t sync_count = 0;
     int64_t updated_at = 0;
+    std::string last_prop_prefix;
+    RtScheduler rt;
 };
 
 std::string json_escape(const std::string &s) {
     std::string out;
-    for (char c : s) {
-        if (c == '"' || c == '\\') { out.push_back('\\'); out.push_back(c); }
-        else if (c == '\n') out += "\\n";
-        else out.push_back(c);
+    out.reserve(s.size() + 8);
+    for (unsigned char c : s) {
+        if (c == '"' || c == '\\') {
+            out.push_back('\\');
+            out.push_back(static_cast<char>(c));
+        } else if (c == '\n') {
+            out += "\\n";
+        } else if (c == '\r') {
+            out += "\\r";
+        } else if (c == '\t') {
+            out += "\\t";
+        } else if (c < 0x20) {
+            char esc[8];
+            snprintf(esc, sizeof(esc), "\\u%04x", c);
+            out += esc;
+        } else {
+            out.push_back(static_cast<char>(c));
+        }
     }
     return out;
 }
 
 std::string format_status_json(const DaemonState &st) {
-    char buf[1536];
+    char buf[2048];
     snprintf(buf, sizeof(buf),
              "{\n"
              "  \"phase\": \"%s\",\n"
              "  \"enabled\": %s,\n"
+             "  \"rt_enabled\": %s,\n"
+             "  \"rt_active_count\": %d,\n"
+             "  \"rt_failed_count\": %d,\n"
              "  \"dolby_active\": %s,\n"
              "  \"route\": \"%s\",\n"
              "  \"acdb_ok\": %s,\n"
@@ -1030,6 +1384,9 @@ std::string format_status_json(const DaemonState &st) {
              "}\n",
              json_escape(st.phase).c_str(),
              st.enabled ? "true" : "false",
+             st.rt_enabled ? "true" : "false",
+             st.rt.active_count(),
+             st.rt.failed_count(),
              st.dolby_active ? "true" : "false",
              json_escape(st.route).c_str(),
              st.acdb_ok ? "true" : "false",
@@ -1054,6 +1411,63 @@ std::string format_status_json(const DaemonState &st) {
              json_escape(st.last_error).c_str(),
              static_cast<long long>(st.updated_at));
     return buf;
+}
+
+void update_module_prop_desc(DaemonState &st) {
+    bool hal_ready = (st.hal.hook_ready == 1 && st.hal.pid == st.hal_pid && st.hal_pid > 0);
+    std::string prefix;
+    if (!st.enabled) {
+        prefix = "[已停用]";
+    } else if (!st.acdb_ok) {
+        prefix = "[异常 · ACDB未挂载]";
+    } else if (!hal_ready) {
+        prefix = "[异常 · HAL未挂载]";
+    } else if (!st.dolby_active) {
+        prefix = "[待开启系统杜比]";
+    } else {
+        if (g_dc.speaker_channels > 0) {
+            char pbuf[64];
+            snprintf(pbuf, sizeof(pbuf), "[运行中 · %d声道%s]",
+                     g_dc.speaker_channels, st.rt_enabled ? " · RT" : "");
+            prefix = pbuf;
+        } else {
+            prefix = st.rt_enabled ? "[运行中 · RT]" : "[运行中]";
+        }
+    }
+    if (prefix == st.last_prop_prefix) return;
+
+    std::string content = read_text_file(kModPropFile);
+    if (content.empty()) return;
+
+    std::string out;
+    out.reserve(content.size() + prefix.size() + 4);
+    bool updated = false;
+    size_t pos = 0;
+    while (pos < content.size()) {
+        size_t nl = content.find('\n', pos);
+        bool has_nl = (nl != std::string::npos);
+        std::string line = has_nl ? content.substr(pos, nl - pos) : content.substr(pos);
+        pos = has_nl ? (nl + 1) : content.size();
+        if (!line.empty() && line.back() == '\r') line.pop_back();
+        if (line.compare(0, 12, "description=") == 0) {
+            std::string desc = line.substr(12);
+            if (!desc.empty() && desc[0] == '[') {
+                size_t close = desc.find("] ");
+                if (close != std::string::npos) {
+                    desc = desc.substr(close + 2);
+                }
+            }
+            out += "description=" + prefix + " " + desc;
+            updated = true;
+        } else {
+            out += line;
+        }
+        if (has_nl) out.push_back('\n');
+    }
+    if (!updated) return;
+    if (write_file_atomic(kModPropFile, kModPropTmp, out, 0644)) {
+        st.last_prop_prefix = prefix;
+    }
 }
 
 void publish_status(DaemonState &st) {
@@ -1168,6 +1582,7 @@ void reconcile_tick(DaemonState &st, bool force_resync) {
     set_prop_if_changed(kLlDevppProp, g_dc.ll_devpp);
     set_prop_if_changed(kHasUllProp, g_dc.has_ull ? "1" : "0");
     st.enabled = is_enabled();
+    st.rt_enabled = is_rt_enabled();
     st.dolby_active = is_dolby_implementer(force_resync);
     FlingerState fs;
     st.route = detect_route_policy_aware(&fs);
@@ -1177,11 +1592,17 @@ void reconcile_tick(DaemonState &st, bool force_resync) {
     st.vol_db = 0.0f;
     get_speaker_dolby_vol(&st.vol_q12_4, &st.vol_db);
 
+    auto finalize = [&]() {
+        st.rt.sync(st.rt_enabled && st.phase == "synced", st.hal_pid, fs.active_media_pids);
+        update_module_prop_desc(st);
+        publish_status(st);
+    };
+
     if (!st.enabled) {
         restore_dolby_off(st);
         set_request_prop("off");
         st.phase = "disabled";
-        publish_status(st);
+        finalize();
         return;
     }
 
@@ -1189,7 +1610,7 @@ void reconcile_tick(DaemonState &st, bool force_resync) {
         set_request_prop("off");
         st.phase = "error";
         st.last_error = "acdb_mismatch_or_missing";
-        publish_status(st);
+        finalize();
         return;
     }
 
@@ -1197,7 +1618,7 @@ void reconcile_tick(DaemonState &st, bool force_resync) {
         restore_dolby_off(st);
         set_request_prop("off");
         st.phase = "dolby_inactive";
-        publish_status(st);
+        finalize();
         return;
     }
 
@@ -1205,7 +1626,7 @@ void reconcile_tick(DaemonState &st, bool force_resync) {
         restore_dolby_off(st);
         set_request_prop("off");
         st.phase = "non_speaker";
-        publish_status(st);
+        finalize();
         return;
     }
 
@@ -1226,7 +1647,7 @@ void reconcile_tick(DaemonState &st, bool force_resync) {
                     fs.ull_ring_or_call || fs.ull_non_media_active)
                        ? "non_media_bypass"
                        : "waiting_stream";
-        publish_status(st);
+        finalize();
         return;
     }
 
@@ -1236,7 +1657,7 @@ void reconcile_tick(DaemonState &st, bool force_resync) {
     if (!snap.ok) {
         st.phase = "error";
         st.last_error = snap.error;
-        publish_status(st);
+        finalize();
         return;
     }
     st.param_count = static_cast<uint32_t>(snap.params.size());
@@ -1248,7 +1669,7 @@ void reconcile_tick(DaemonState &st, bool force_resync) {
         st.pal_online = false;
         st.phase = "error";
         st.last_error = "pal_unavailable";
-        publish_status(st);
+        finalize();
         return;
     }
     st.pal_online = true;
@@ -1275,7 +1696,7 @@ void reconcile_tick(DaemonState &st, bool force_resync) {
         st.active_streams = "none";
         st.applied_hash = 0;
         st.phase = "waiting_stream";
-        publish_status(st);
+        finalize();
         return;
     }
 
@@ -1283,7 +1704,7 @@ void reconcile_tick(DaemonState &st, bool force_resync) {
     if (enable_failed) {
         st.phase = "error";
         st.last_error = "pal_enable_failed";
-        publish_status(st);
+        finalize();
         return;
     }
 
@@ -1291,7 +1712,7 @@ void reconcile_tick(DaemonState &st, bool force_resync) {
     st.last_updated_params = total_updated;
     if (total_updated > 0) st.sync_count++;
     st.phase = "synced";
-    publish_status(st);
+    finalize();
 }
 
 int cmd_daemon() {
@@ -1326,6 +1747,7 @@ int cmd_daemon() {
         }
     }
 
+    st.rt.restore_all();
     restore_dolby_off(st);
     set_request_prop("off");
     st.phase = "stopped";
@@ -1425,6 +1847,7 @@ int cmd_status(bool oneline) {
         g_dc = load_device_conf();
         DaemonState st;
         st.enabled = is_enabled();
+        st.rt_enabled = is_rt_enabled();
         st.dolby_active = is_dolby_implementer(true);
         st.route = detect_route_policy_aware();
         st.acdb_ok = acdb_matches_module(true);
@@ -1441,14 +1864,597 @@ int cmd_status(bool oneline) {
     return 0;
 }
 
+/* ---------- Post-install runtime diagnostics ---------- */
+
+bool ci_contains(const std::string &hay, const char *needle) {
+    size_t nlen = strlen(needle);
+    if (nlen == 0) return true;
+    if (hay.size() < nlen) return false;
+    for (size_t i = 0; i + nlen <= hay.size(); i++) {
+        bool match = true;
+        for (size_t j = 0; j < nlen; j++) {
+            unsigned char a = static_cast<unsigned char>(hay[i + j]);
+            unsigned char b = static_cast<unsigned char>(needle[j]);
+            if (a >= 'A' && a <= 'Z') a = static_cast<unsigned char>(a + 32);
+            if (b >= 'A' && b <= 'Z') b = static_cast<unsigned char>(b + 32);
+            if (a != b) { match = false; break; }
+        }
+        if (match) return true;
+    }
+    return false;
+}
+
+bool ends_with_ci(const std::string &s, const char *suffix) {
+    size_t slen = strlen(suffix);
+    if (s.size() < slen) return false;
+    size_t off = s.size() - slen;
+    for (size_t i = 0; i < slen; i++) {
+        unsigned char a = static_cast<unsigned char>(s[off + i]);
+        unsigned char b = static_cast<unsigned char>(suffix[i]);
+        if (a >= 'A' && a <= 'Z') a = static_cast<unsigned char>(a + 32);
+        if (b >= 'A' && b <= 'Z') b = static_cast<unsigned char>(b + 32);
+        if (a != b) return false;
+    }
+    return true;
+}
+
+bool starts_with_str(const std::string &s, const char *prefix) {
+    return s.compare(0, strlen(prefix), prefix) == 0;
+}
+
+bool file_contains_literal(const char *path, const char *needle) {
+    FILE *f = fopen(path, "rb");
+    if (!f) return false;
+    size_t nlen = strlen(needle);
+    if (nlen == 0) { fclose(f); return true; }
+    std::string tail;
+    char buf[8192];
+    size_t r;
+    bool found = false;
+    while ((r = fread(buf, 1, sizeof(buf), f)) > 0) {
+        std::string chunk = tail;
+        chunk.append(buf, r);
+        if (chunk.find(needle) != std::string::npos) {
+            found = true;
+            break;
+        }
+        if (chunk.size() >= nlen) {
+            tail = chunk.substr(chunk.size() - (nlen - 1));
+        } else {
+            tail = chunk;
+        }
+    }
+    fclose(f);
+    return found;
+}
+
+struct ModulePropInfo {
+    std::string name;
+    std::string version;
+    std::string version_code;
+    std::string description;
+};
+
+ModulePropInfo parse_module_prop(const std::string &path) {
+    ModulePropInfo info;
+    std::string txt = read_text_file(path.c_str());
+    size_t pos = 0;
+    while (pos < txt.size()) {
+        size_t nl = txt.find('\n', pos);
+        if (nl == std::string::npos) nl = txt.size();
+        std::string line = txt.substr(pos, nl - pos);
+        pos = nl + 1;
+        while (!line.empty() && (line.back() == '\r' || line.back() == ' ')) line.pop_back();
+        if (starts_with_str(line, "name=")) info.name = line.substr(5);
+        else if (starts_with_str(line, "version=")) info.version = line.substr(8);
+        else if (starts_with_str(line, "versionCode=")) info.version_code = line.substr(12);
+        else if (starts_with_str(line, "description=")) info.description = line.substr(12);
+    }
+    return info;
+}
+
+struct PayloadFlags {
+    bool has_dax = false;
+    bool has_aaudio = false;
+    bool has_primary_xml = false;
+    bool has_acdb = false;
+    bool has_zn_ref = false;
+};
+
+void scan_module_tree(const std::string &dir, int depth, int max_depth,
+                      const std::string &acdb_base, bool check_zn, PayloadFlags &pf) {
+    if (depth > max_depth) return;
+    DIR *d = opendir(dir.c_str());
+    if (!d) return;
+    while (struct dirent *de = readdir(d)) {
+        const char *fn = de->d_name;
+        if (strcmp(fn, ".") == 0 || strcmp(fn, "..") == 0) continue;
+        std::string full = dir + "/" + fn;
+        struct stat st{};
+        if (lstat(full.c_str(), &st) != 0) continue;
+        if (S_ISLNK(st.st_mode)) continue;
+        if (S_ISDIR(st.st_mode)) {
+            scan_module_tree(full, depth + 1, max_depth, acdb_base, check_zn, pf);
+        } else if (S_ISREG(st.st_mode)) {
+            std::string name(fn);
+            if ((starts_with_str(name, "dax-") && ends_with_ci(name, ".xml")) ||
+                starts_with_str(name, "dax_default")) {
+                pf.has_dax = true;
+            }
+            if (starts_with_str(name, "libaaudio_internal") && ends_with_ci(name, ".so")) {
+                pf.has_aaudio = true;
+            }
+            if (name == "audio_module_config_primary.xml") {
+                pf.has_primary_xml = true;
+            }
+            if (!acdb_base.empty() && name == acdb_base) {
+                pf.has_acdb = true;
+            }
+            if (check_zn && depth <= 3 && !pf.has_zn_ref && st.st_size > 0 && st.st_size < 16 * 1024 * 1024) {
+                if (file_contains_literal(full.c_str(), "zn_modules.txt")) {
+                    pf.has_zn_ref = true;
+                }
+            }
+        }
+    }
+    closedir(d);
+}
+
+struct ModuleScanSummary {
+    std::string zn_loader;
+    std::string zygisk_found;
+    bool zn_old = false;
+    bool zn_nya = false;
+    std::vector<std::string> tuning_sources;
+    std::vector<std::string> conflicts;
+};
+
+bool path_exists(const std::string &p) {
+    struct stat st{};
+    return stat(p.c_str(), &st) == 0;
+}
+
+ModuleScanSummary scan_installed_modules(const std::string &acdb_base) {
+    ModuleScanSummary sum;
+    DIR *d = opendir(kModulesRoot);
+    if (!d) return sum;
+
+    std::vector<std::string> ids;
+    while (struct dirent *de = readdir(d)) {
+        if (de->d_name[0] == '.') continue;
+        std::string id(de->d_name);
+        if (id == "GameSpeakerDolby") continue;
+        std::string mdir = std::string(kModulesRoot) + "/" + id;
+        struct stat st{};
+        if (stat(mdir.c_str(), &st) != 0 || !S_ISDIR(st.st_mode)) continue;
+        if (path_exists(mdir + "/disable") || path_exists(mdir + "/remove")) continue;
+        ids.push_back(std::move(id));
+    }
+    closedir(d);
+    std::sort(ids.begin(), ids.end());
+
+    for (const auto &id : ids) {
+        std::string mdir = std::string(kModulesRoot) + "/" + id;
+        ModulePropInfo prop = parse_module_prop(mdir + "/module.prop");
+        std::string disp_name = prop.name.empty() ? id : prop.name;
+        std::string meta = id + "|" + disp_name + "|" + prop.description;
+        std::string id_name = id + "|" + disp_name;
+
+        bool skip_z = ci_contains(id_name, "lsposed") || ci_contains(id_name, "shamiko") ||
+                      ci_contains(id_name, "tricky") || ci_contains(id_name, "playintegrity") ||
+                      ci_contains(id_name, "hma");
+        bool maybe_z = !skip_z && (ci_contains(meta, "zygisk") || ci_contains(meta, "znnext") ||
+                                   ci_contains(meta, "zn_modules") || meta.find("ZN") != std::string::npos ||
+                                   meta.find("zn-") != std::string::npos);
+
+        PayloadFlags pf;
+        scan_module_tree(mdir, 0, 5, acdb_base, maybe_z && sum.zn_loader.empty(), pf);
+
+        if (maybe_z && sum.zn_loader.empty()) {
+            if (ci_contains(id_name, "nyazygisk")) {
+                if (sum.zygisk_found.empty()) sum.zygisk_found = disp_name + " (" + id + ")";
+                sum.zn_nya = true;
+            } else if (ci_contains(id_name, "krizygisk") || ci_contains(id_name, "znnext") ||
+                       ci_contains(id_name, "zygisknext")) {
+                sum.zn_loader = disp_name + " (" + id + ")";
+            } else if (id == "zygisksu") {
+                int vc = atoi(prop.version_code.c_str());
+                if (vc >= 864) {
+                    sum.zn_loader = "Zygisk Next (versionCode=" + prop.version_code + ")";
+                } else {
+                    if (sum.zygisk_found.empty()) {
+                        sum.zygisk_found = "Zygisk Next (versionCode=" +
+                                           (prop.version_code.empty() ? std::string("?") : prop.version_code) + ")";
+                    }
+                    if (vc > 0) sum.zn_old = true;
+                }
+            } else if (pf.has_zn_ref) {
+                sum.zn_loader = disp_name + " (" + id + ")";
+            } else if (ci_contains(id_name, "rezygisk") || ci_contains(id_name, "neozygisk") ||
+                       ci_contains(id_name, "zygisk")) {
+                if (sum.zygisk_found.empty()) sum.zygisk_found = disp_name + " (" + id + ")";
+            }
+        }
+
+        if (pf.has_dax) {
+            std::string tlabel = disp_name;
+            if (!prop.version.empty()) tlabel += " (" + prop.version + ")";
+            sum.tuning_sources.push_back(std::move(tlabel));
+        }
+
+        if (id == "speaker_fast_dolby") {
+            sum.conflicts.push_back("检测到旧版模块 speaker_fast_dolby，请卸载以免冲突");
+        }
+        if (pf.has_acdb) {
+            sum.conflicts.push_back(disp_name + " (" + id + ") 包含同名 " + acdb_base + "（可能覆盖挂载）");
+        }
+        if (pf.has_aaudio) {
+            sum.conflicts.push_back(disp_name + " (" + id + ") 替换 libaaudio_internal*.so（会解锁 MMAP_NOIRQ 绕过杜比）");
+        }
+        if (pf.has_primary_xml) {
+            sum.conflicts.push_back(disp_name + " (" + id + ") 修改 audio_module_config_primary.xml（可能剥离 FAST/RAW）");
+        }
+        if (id == "hyperaudio" && !pf.has_aaudio && !pf.has_primary_xml) {
+            sum.conflicts.push_back("检测到 HyperAudio (" + id + ")，请勿将外放游戏加入剥离 FAST 或 MMAP 解锁名单");
+        }
+    }
+
+    if (sum.zn_loader.empty() && sum.zygisk_found.empty()) {
+        std::string ps_z = run_cmd_line("ps -A 2>/dev/null | grep -iE 'zygiskd|zn-daemon|nyazygisk|rezygisk' | head -n 1");
+        if (!ps_z.empty()) {
+            sum.zygisk_found = "运行中的 Zygisk 进程";
+        }
+    }
+    return sum;
+}
+
+std::vector<std::string> read_last_nonempty_lines(const char *path, size_t max_lines) {
+    std::string txt = read_text_file(path);
+    std::vector<std::string> all;
+    size_t pos = 0;
+    while (pos < txt.size()) {
+        size_t nl = txt.find('\n', pos);
+        if (nl == std::string::npos) nl = txt.size();
+        std::string line = txt.substr(pos, nl - pos);
+        pos = nl + 1;
+        while (!line.empty() && (line.back() == '\r' || line.back() == ' ')) line.pop_back();
+        if (!line.empty()) all.push_back(std::move(line));
+    }
+    if (all.size() <= max_lines) return all;
+    return std::vector<std::string>(all.end() - static_cast<ptrdiff_t>(max_lines), all.end());
+}
+
+struct DiagCheck {
+    std::string id;
+    std::string label;
+    std::string level; /* ok | warn | err */
+    std::string detail;
+};
+
+const char *level_tag_cn(const std::string &lv) {
+    if (lv == "ok") return "[正常]";
+    if (lv == "warn") return "[警告]";
+    return "[异常]";
+}
+
+int cmd_diagnose(bool as_json, bool oneline) {
+    g_dc = load_device_conf();
+    bool enabled = is_enabled();
+    bool rt_enabled = is_rt_enabled();
+
+    std::string acdb_base = g_dc.acdb_rel;
+    size_t slash = acdb_base.rfind('/');
+    if (slash != std::string::npos) acdb_base = acdb_base.substr(slash + 1);
+
+    ModuleScanSummary mscan = scan_installed_modules(acdb_base);
+    std::string tuning_source = "系统自带杜比调音";
+    if (!mscan.tuning_sources.empty()) {
+        tuning_source.clear();
+        for (size_t i = 0; i < mscan.tuning_sources.size(); i++) {
+            if (i > 0) tuning_source += "、";
+            tuning_source += mscan.tuning_sources[i];
+        }
+    }
+
+    int daemon_pid = 0;
+    bool daemon_alive = false;
+    std::string pid_s = read_text_file(kPidFile);
+    if (!pid_s.empty()) {
+        daemon_pid = atoi(pid_s.c_str());
+        if (daemon_pid > 1 && kill(daemon_pid, 0) == 0) {
+            daemon_alive = true;
+        }
+    }
+
+    int hal_pid = get_hal_pid();
+    HalState hal = read_hal_state();
+    bool hal_map_found = false;
+    if (hal_pid > 1) {
+        char mpath[64];
+        snprintf(mpath, sizeof(mpath), "/proc/%d/maps", hal_pid);
+        std::string maps = read_text_file(mpath);
+        hal_map_found = (maps.find("libfastdolby_hal_zn.so") != std::string::npos);
+    }
+
+    bool acdb_ok = acdb_matches_module(true);
+    std::vector<std::string> mount_tail = read_last_nonempty_lines(kMountLogFile, 2);
+
+    DmsSnapshot dms = query_dms_snapshot();
+    AIBinder *pal = get_service_binder(kPalService, kPalDesc);
+    bool pal_ok = (pal != nullptr);
+    if (pal) AIBinder_decStrong(pal);
+    bool dolby_impl = is_dolby_implementer(true);
+    std::string impl_setting = run_cmd_line("settings get global effect_implementer 2>/dev/null");
+    std::string impl_prop = get_prop_str("persist.vendor.audio.effectimplenter");
+
+    int32_t vol_q = 0;
+    float vol_db = 0.0f;
+    bool vol_ok = get_speaker_dolby_vol(&vol_q, &vol_db);
+
+    FlingerState fs = inspect_audio_flinger();
+
+    std::string model = get_prop_str("ro.product.model");
+    std::string dev = get_prop_str("ro.product.device");
+    std::string mios = get_prop_str("ro.mi.os.version.name");
+    if (mios.empty()) mios = get_prop_str("ro.miui.ui.version.name");
+    std::string rel = get_prop_str("ro.build.version.release");
+    std::string sdk = get_prop_str("ro.build.version.sdk");
+    std::string soc = get_prop_str("ro.soc.model");
+    std::string plat = get_prop_str("ro.board.platform");
+    struct utsname uts{};
+    uname(&uts);
+
+    std::vector<DiagCheck> checks;
+
+    /* 1. daemon */
+    {
+        DiagCheck c{"daemon", "守护进程", "ok", ""};
+        if (daemon_alive) {
+            c.detail = "运行中 (PID=" + std::to_string(daemon_pid) + (enabled ? "，同步已启用" : "，同步已停用") + ")";
+        } else if (!enabled) {
+            c.level = "warn";
+            c.detail = "未运行（模块当前已停用）";
+        } else {
+            c.level = "err";
+            c.detail = "未运行，请重启设备或检查 service.sh 日志";
+        }
+        checks.push_back(std::move(c));
+    }
+
+    /* 2. zygisk */
+    std::string zygisk_label = "未检测到";
+    {
+        DiagCheck c{"zygisk", "Zygisk 注入环境", "ok", ""};
+        if (!mscan.zn_loader.empty()) {
+            zygisk_label = mscan.zn_loader;
+            c.detail = mscan.zn_loader;
+        } else if (mscan.zn_nya) {
+            zygisk_label = mscan.zygisk_found;
+            c.level = "warn";
+            c.detail = mscan.zygisk_found + "（实测当前版本无法注入高通 vendor 音频 HAL）";
+        } else if (mscan.zn_old) {
+            zygisk_label = mscan.zygisk_found;
+            c.level = "warn";
+            c.detail = mscan.zygisk_found + "（版本低于 864，建议升级）";
+        } else if (!mscan.zygisk_found.empty()) {
+            zygisk_label = mscan.zygisk_found;
+            c.level = "warn";
+            c.detail = mscan.zygisk_found + "（未确认支持 zn_modules.txt / Native API 4）";
+        } else {
+            c.level = "err";
+            c.detail = "未检测到任何 Zygisk 实现";
+        }
+        checks.push_back(std::move(c));
+    }
+
+    /* 3. hal_hook */
+    {
+        DiagCheck c{"hal_hook", "HAL Hook 挂载", "ok", ""};
+        bool state_ready = (hal.hook_ready == 1 && hal.pid == hal_pid && hal_pid > 0);
+        if (hal_pid <= 0) {
+            c.level = "err";
+            c.detail = "未检测到 audiohalservice.qti 进程";
+        } else if (hal_map_found && state_ready) {
+            char buf[160];
+            snprintf(buf, sizeof(buf), "已挂载 (PID=%d, sel=0x%x, hits=%llu)",
+                     hal_pid, hal.selector, static_cast<unsigned long long>(hal.hits));
+            c.detail = buf;
+        } else if (hal_map_found || state_ready) {
+            c.level = "warn";
+            char buf[192];
+            snprintf(buf, sizeof(buf), "部分就绪 (PID=%d, maps=%s, ready=%d, sel=0x%x)",
+                     hal_pid, hal_map_found ? "Y" : "N", hal.hook_ready, hal.selector);
+            c.detail = buf;
+        } else {
+            c.level = "err";
+            c.detail = "未挂载 (PID=" + std::to_string(hal_pid) + "，libfastdolby_hal_zn.so 不在进程映射中)";
+        }
+        checks.push_back(std::move(c));
+    }
+
+    /* 4. acdb */
+    {
+        DiagCheck c{"acdb", "ACDB 快轨图挂载", "ok", ""};
+        if (acdb_ok) {
+            c.detail = "已就绪 (" + std::to_string(g_dc.speaker_channels) + "声道, devpp=" +
+                       g_dc.ll_devpp + ", ULL=" + (g_dc.has_ull ? "Y" : "N") + ")";
+        } else {
+            c.level = "err";
+            c.detail = "未生效或与模块补丁不一致 (目标=/" + g_dc.acdb_rel + ")";
+            if (!mount_tail.empty()) {
+                c.detail += "；" + mount_tail.back();
+            }
+        }
+        checks.push_back(std::move(c));
+    }
+
+    /* 5. dolby */
+    {
+        DiagCheck c{"dolby", "杜比服务与开关", "ok", ""};
+        if (!dms.ok || !pal_ok) {
+            c.level = "err";
+            c.detail = std::string("DMS=") + (dms.ok ? "正常" : ("异常(" + dms.error + ")")) +
+                       "，IPAL=" + (pal_ok ? "正常" : "不可用");
+        } else if (!dolby_impl) {
+            c.level = "warn";
+            c.detail = "DMS/IPAL 正常，但系统杜比全景声当前未开启 (impl=" +
+                       (impl_setting.empty() ? std::string("空") : impl_setting) + ")";
+        } else {
+            char buf[160];
+            snprintf(buf, sizeof(buf), "正常 (%zu 项参数, hash=%016llx, 杜比=ON)",
+                     dms.params.size(), static_cast<unsigned long long>(dms.hash));
+            c.detail = buf;
+        }
+        checks.push_back(std::move(c));
+    }
+
+    /* 6. fast_path */
+    {
+        DiagCheck c{"fast_path", "游戏快轨通路", "ok", ""};
+        bool stripped = (fs.primary_seen && !fs.primary_has_fast);
+        if (stripped && fs.has_mmap_thread) {
+            c.level = "warn";
+            c.detail = "PRIMARY 缺少 FAST 标记，且存在 MMAP_NOIRQ 线程（可能被其他模块绕过杜比）";
+        } else if (stripped) {
+            c.level = "warn";
+            c.detail = "PRIMARY 输出线程缺少 FAST 标记（可能被其他模块剥离 FAST）";
+        } else if (fs.has_mmap_thread) {
+            c.level = "warn";
+            c.detail = std::string("检测到 MMAP_NOIRQ 输出线程") +
+                       (fs.mmap_active ? "（当前活跃，会绕过杜比）" : "（当前待机）");
+        } else {
+            c.detail = "共 " + std::to_string(fs.threads.size()) + " 条输出线程，路由=" + fs.route;
+        }
+        checks.push_back(std::move(c));
+    }
+
+    /* 7. conflicts */
+    {
+        DiagCheck c{"conflicts", "冲突模块检测", "ok", ""};
+        if (mscan.conflicts.empty()) {
+            c.detail = "未发现潜在冲突模块";
+        } else {
+            c.level = "warn";
+            c.detail = "发现 " + std::to_string(mscan.conflicts.size()) + " 项风险：" + mscan.conflicts[0];
+        }
+        checks.push_back(std::move(c));
+    }
+
+    /* 8. tuning */
+    {
+        checks.push_back(DiagCheck{"tuning", "杜比调音来源", "ok", tuning_source});
+    }
+
+    /* 9. rt */
+    {
+        checks.push_back(DiagCheck{
+            "rt",
+            "音频线程 RT 调度",
+            "ok",
+            rt_enabled ? "已开启（仅在 synced 状态对音频线程生效）" : "已关闭（默认）"
+        });
+    }
+
+    std::string summary_level = "ok";
+    for (const auto &c : checks) {
+        if (c.level == "err") { summary_level = "err"; break; }
+        if (c.level == "warn") summary_level = "warn";
+    }
+
+    /* Build clean privacy-safe plain-text report */
+    std::string report;
+    report += "========== GameSpeakerDolby 运行诊断 (v" + std::string(kVersionStr) + ") ==========\n";
+    report += "设备：" + (model.empty() ? std::string("未知") : model) + " (" +
+              (dev.empty() ? std::string("未知") : dev) + ") | 系统：" +
+              (mios.empty() ? std::string("未知") : mios) + " / Android " +
+              (rel.empty() ? std::string("?") : rel) + " (SDK " +
+              (sdk.empty() ? std::string("?") : sdk) + ")\n";
+    report += "平台：soc=" + (soc.empty() ? std::string("?") : soc) +
+              " plat=" + (plat.empty() ? std::string("?") : plat) +
+              " | 内核：" + (uts.release[0] ? std::string(uts.release) : std::string("?")) + "\n";
+    report += "配置：acdb=/" + g_dc.acdb_rel + " (" + std::to_string(g_dc.speaker_channels) +
+              "ch, devpp=" + g_dc.ll_devpp + ", ull=" + (g_dc.has_ull ? "1" : "0") + ")\n";
+    {
+        char vbuf[128];
+        if (vol_ok) {
+            snprintf(vbuf, sizeof(vbuf), "%.2f dB (Q12.4=%d)", vol_db, vol_q);
+        } else {
+            snprintf(vbuf, sizeof(vbuf), "不可用");
+        }
+        report += "环境：effect_implementer=" + (impl_setting.empty() ? std::string("空") : impl_setting) +
+                  " / prop=" + (impl_prop.empty() ? std::string("空") : impl_prop) +
+                  " | 外放音量=" + vbuf + "\n";
+    }
+    report += "--- 检查项 ---\n";
+    for (const auto &c : checks) {
+        report += std::string(level_tag_cn(c.level)) + " " + c.label + "：" + c.detail + "\n";
+    }
+    if (!mount_tail.empty()) {
+        report += "--- mount.log (末尾) ---\n";
+        for (const auto &ln : mount_tail) report += "  " + ln + "\n";
+    }
+    if (!fs.threads.empty()) {
+        report += "--- AudioFlinger 输出线程 ---\n";
+        for (const auto &t : fs.threads) {
+            report += "  " + (t.name.empty() ? std::string("unnamed") : t.name) +
+                      " [" + (t.flags.empty() ? std::string("none") : t.flags) + "] " +
+                      (t.standby ? "standby" : "active") +
+                      " tracks=" + std::to_string(t.active_tracks) + "\n";
+        }
+    }
+    if (!mscan.conflicts.empty()) {
+        report += "--- 冲突/风险明细 ---\n";
+        for (const auto &cf : mscan.conflicts) report += "  · " + cf + "\n";
+    }
+    report += "========== 诊断结束 ==========\n";
+
+    if (!as_json) {
+        printf("%s", report.c_str());
+        return (summary_level == "err") ? 1 : 0;
+    }
+
+    std::string js = "{\n";
+    js += "  \"version\": \"" + json_escape(kVersionStr) + "\",\n";
+    js += "  \"summary_level\": \"" + json_escape(summary_level) + "\",\n";
+    js += "  \"tuning_source\": \"" + json_escape(tuning_source) + "\",\n";
+    js += "  \"zygisk\": \"" + json_escape(zygisk_label) + "\",\n";
+    js += "  \"checks\": [\n";
+    for (size_t i = 0; i < checks.size(); i++) {
+        const auto &c = checks[i];
+        js += "    {\"id\": \"" + json_escape(c.id) +
+              "\", \"label\": \"" + json_escape(c.label) +
+              "\", \"level\": \"" + json_escape(c.level) +
+              "\", \"detail\": \"" + json_escape(c.detail) + "\"}";
+        if (i + 1 < checks.size()) js += ",";
+        js += "\n";
+    }
+    js += "  ],\n";
+    js += "  \"conflicts\": [\n";
+    for (size_t i = 0; i < mscan.conflicts.size(); i++) {
+        js += "    \"" + json_escape(mscan.conflicts[i]) + "\"";
+        if (i + 1 < mscan.conflicts.size()) js += ",";
+        js += "\n";
+    }
+    js += "  ],\n";
+    js += "  \"report\": \"" + json_escape(report) + "\"\n";
+    js += "}\n";
+
+    if (oneline) js = compact_json_oneline(js);
+    printf("%s", js.c_str());
+    return 0;
+}
+
 } // namespace
 
 int main(int argc, char **argv) {
     bool oneline = false;
+    bool as_json = false;
     const char *cmd = nullptr;
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "--oneline") == 0) {
             oneline = true;
+        } else if (strcmp(argv[i], "--json") == 0) {
+            as_json = true;
         } else if (!cmd) {
             cmd = argv[i];
         } else {
@@ -1457,12 +2463,13 @@ int main(int argc, char **argv) {
         }
     }
     if (!cmd) {
-        fprintf(stderr, "Usage: %s <daemon|probe-dms|status|enable|disable|resync> [--oneline]\n", argv[0]);
+        fprintf(stderr, "Usage: %s <daemon|probe-dms|status|enable|disable|resync|rt-enable|rt-disable|diagnose> [--json] [--oneline]\n", argv[0]);
         return 2;
     }
     if (strcmp(cmd, "daemon") == 0) return cmd_daemon();
     if (strcmp(cmd, "probe-dms") == 0) return cmd_probe_dms();
     if (strcmp(cmd, "status") == 0) return cmd_status(oneline);
+    if (strcmp(cmd, "diagnose") == 0) return cmd_diagnose(as_json, oneline);
     if (strcmp(cmd, "enable") == 0) {
         if (!write_enabled(true)) return 1;
         signal_daemon();
@@ -1471,6 +2478,18 @@ int main(int argc, char **argv) {
     }
     if (strcmp(cmd, "disable") == 0) {
         if (!write_enabled(false)) return 1;
+        signal_daemon();
+        usleep(400 * 1000);
+        return cmd_status(oneline);
+    }
+    if (strcmp(cmd, "rt-enable") == 0) {
+        if (!write_rt_enabled(true)) return 1;
+        signal_daemon();
+        usleep(400 * 1000);
+        return cmd_status(oneline);
+    }
+    if (strcmp(cmd, "rt-disable") == 0) {
+        if (!write_rt_enabled(false)) return 1;
         signal_daemon();
         usleep(400 * 1000);
         return cmd_status(oneline);

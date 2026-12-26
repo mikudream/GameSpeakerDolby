@@ -2,7 +2,7 @@
 
 在 DSP 侧挂入杜比并实时镜像系统或第三方 DAX3 调音，保留游戏 `FAST` / `RAW` 原生低延迟不卡顿，仅作用于外放。
 
-> 当前版本：**v1.2.3** ｜ 作者：**月见里幽瞳 / Gemini** ｜ 适用范围：**高通 AudioReach + 澎湃OS（HyperOS）内置杜比 DAX3 机型，按能力自动检测**（已实机验证：REDMI K90 Pro Max `myron`）
+> 当前版本：**v1.3.0** ｜ 作者：**月见里幽瞳 / Gemini** ｜ 适用范围：**高通 AudioReach + 澎湃OS（HyperOS）内置杜比 DAX3 机型，按能力自动检测**（已实机验证：REDMI K90 Pro Max `myron`）
 
 ---
 
@@ -20,7 +20,10 @@
 - **非媒体流自动直通防破音（v1.2.3+）**：仅对活跃媒体/游戏流（`STREAM_MUSIC` / `USAGE_MEDIA` / `USAGE_GAME`）启用杜比，铃声、闹钟、通知与系统提示音直通原厂通路，修复响铃瞬间破音问题。
 - **刷入即检（全中文，按能力不按机型）**：安装阶段全流程中文输出（含详细失败原因）；在**小米/Redmi/POCO 骁龙机型**上若兼容性条件不满足，会自动在安装界面打印不含隐私数据的诊断摘要（HAL 位数、AudioReach 库、VINTF/AIDL 服务、ACDB 扫描与 `IDms`/`IPAL` 探测结果），方便截图或保存日志反馈适配。
 - **独立挂载，不依赖元模块（v1.2+）**：补丁后的 ACDB 存放在模块私有路径 `acdb/patched.acdb` 并启用 `skip_mount`，通过 `mount_acdb.sh` 在 `post-fs-data` 与 `post-mount` 双阶段自行 `mount -o bind`，兼容 `hybrid_mount`、`meta-overlayfs`、`meta-magic_mount`、Magisk、APatch 及无元模块的 KernelSU。
-- **轻量 WebUI**：内置 KernelSU WebUI（单行 JSON 通信，兼容 KSU-Next），可查看 HAL Hook、命中计数、活跃流（`ll` / `ull` / `ll+ull`）、调音指纹与音量，支持开关与强制重同步。
+- **轻量 WebUI 与安装后运行诊断（v1.3.0+）**：内置 KernelSU WebUI（单行 JSON 通信，兼容 KSU-Next），可查看 HAL Hook、命中计数、活跃流（`ll` / `ull` / `ll+ull`）、调音指纹、**异步检测的调音来源**与音量，支持开关与强制重同步；新增「运行诊断」卡片（9 项状态清单、一键复制与可折叠纯文本报告）。
+- **动态模块状态前缀（v1.3.0+）**：守护进程实时更新 `module.prop` 的 `description` 前缀（如 `[运行中 · 4声道]` / `[运行中 · 4声道 · RT]` / `[待开启系统杜比]` / `[已停用]` / `[异常 · ...]`），在管理器列表一眼可见运行状态。
+- **可选音频线程实时调度 RT（v1.3.0+，默认关闭）**：WebUI 与 CLI（`rt-enable` / `rt-disable`）可按需开启 `SCHED_FIFO` 优先级提升，仅在 `synced` 状态对 HAL / `audioserver` / 活跃媒体应用音频线程生效；不降低已有更高优先级线程，停止、切出外放或异常时自动恢复原调度策略。
+- **按特征检测冲突模块（v1.3.0+）**：安装脚本与运行诊断都会扫描已启用模块中的 `libaaudio_internal*.so`（解锁 `MMAP_NOIRQ` 绕过杜比）、`audio_module_config_primary.xml`（可能剥离 `FAST/RAW`）、同名 ACDB 与旧版 `speaker_fast_dolby`。
 
 ---
 
@@ -70,11 +73,11 @@
 
 ## 安装与使用
 
-1. 前往 [Releases](../../releases) 下载 `GameSpeakerDolby-v1.2.3-ksu.zip`。
+1. 前往 [Releases](../../releases) 下载 `GameSpeakerDolby-v1.3.0-ksu.zip`。
 2. 在 KernelSU / Magisk 中刷入（或通过 `adb` 安装）：
    ```sh
-   adb push GameSpeakerDolby-v1.2.3-ksu.zip /sdcard/Download/
-   adb shell su -c "/data/adb/ksu/bin/ksud module install /sdcard/Download/GameSpeakerDolby-v1.2.3-ksu.zip"
+   adb push GameSpeakerDolby-v1.3.0-ksu.zip /sdcard/Download/
+   adb shell su -c "/data/adb/ksu/bin/ksud module install /sdcard/Download/GameSpeakerDolby-v1.3.0-ksu.zip"
    ```
 3. 确认刷入日志末尾显示 `[完成] 全部能力检测通过（N 声道外放），请重启设备生效！` 后**重启设备**。
 4. 重启后可在 KernelSU 模块列表中点击 **WebUI** 查看实时状态，或点击 **Action** 按钮快捷切换启停。
@@ -82,6 +85,14 @@
 ### 常用诊断命令
 
 ```sh
+# 一键运行安装后诊断（默认纯文本；可加 --json / --oneline 输出结构化 JSON）
+su -c "/data/adb/modules/GameSpeakerDolby/bin/fastdolbyd diagnose"
+su -c "/data/adb/modules/GameSpeakerDolby/bin/fastdolbyd diagnose --json --oneline"
+
+# 启停可选的音频线程 RT 调度（默认关闭）
+su -c "/data/adb/modules/GameSpeakerDolby/bin/fastdolbyd rt-enable"
+su -c "/data/adb/modules/GameSpeakerDolby/bin/fastdolbyd rt-disable"
+
 # 只读探测 DMS / IPAL / 音量 / 杜比开关
 su -c "/data/adb/modules/GameSpeakerDolby/bin/fastdolbyd probe-dms"
 
@@ -115,7 +126,9 @@ su -c "/data/adb/modules/GameSpeakerDolby/bin/acdb_fast_patcher check /odm/etc/a
 powershell -NoProfile -ExecutionPolicy Bypass -File .\build.ps1
 ```
 
-构建产物：`dist/GameSpeakerDolby-v1.2.3-ksu.zip`
+构建产物：`dist/GameSpeakerDolby-v1.3.0-ksu.zip`
+
+构建过程中会自动执行 `node --check module/webroot/app.js` 与 `node tests/test_webui_dom.js` 做 WebUI 语法和 DOM ID 静态校验。
 
 离线校验 ACDB 补丁（需自行从设备提取 `refs/Mi_acdb_cal.acdb.stock` 与参考 `refs/Mi_acdb_cal.acdb.myron_ref`；`patcher_host.exe` 可用 zig 以 `-target x86_64-windows-gnu` 编译同一份源码）：
 
