@@ -263,7 +263,7 @@ print_compat_diag() {
     D_REASON="$1"
     ui_print "!"
     ui_print "! 安装条件未满足，正在收集小米骁龙设备兼容性诊断信息（不含隐私数据）..."
-    ui_print "========== GameSpeakerDolby 兼容性诊断 (v1.3.0) =========="
+    ui_print "========== GameSpeakerDolby 兼容性诊断 (v1.3.1) =========="
     ui_print "失败原因：${D_REASON}"
     OS_STR="${MIOS:-${MIUI:-未知}}"
     ui_print "设备：${MODEL:-未知} (${DEV:-未知}) | 品牌：${BRAND:-未知} | 系统：${OS_STR} (${INC_VER:-未知}) / Android ${AND_VER:-?} (SDK ${AND_SDK:-?})"
@@ -592,8 +592,130 @@ else
 fi
 
 # 8. 模块冲突与共存扫描（仅提示，不中断安装）
+check_primary_xml_strip() {
+    awk '
+    function trim(s) {
+        sub(/^[ \t\r\n]+/, "", s)
+        sub(/[ \t\r\n]+$/, "", s)
+        return s
+    }
+    function attr_val(t, k,   p, s, q, e) {
+        s = t
+        while (length(s) > 0) {
+            p = index(s, k)
+            if (p == 0) return ""
+            left = (p == 1) ? " " : substr(s, p - 1, 1)
+            s = substr(s, p + length(k))
+            if (left !~ /[ \t\r\n]/) continue
+            sub(/^[ \t\r\n]+/, "", s)
+            if (substr(s, 1, 1) != "=") continue
+            s = substr(s, 2)
+            sub(/^[ \t\r\n]+/, "", s)
+            q = substr(s, 1, 1)
+            if (q != "\"" && q != "\047") continue
+            s = substr(s, 2)
+            e = index(s, q)
+            if (e == 0) return ""
+            return trim(substr(s, 1, e - 1))
+        }
+        return ""
+    }
+    function norm_flags(f,   s) {
+        s = f
+        gsub(/[|,\t\r\n]+/, " ", s)
+        return " " trim(s) " "
+    }
+    function has_flag(nf, fl) {
+        return index(nf, " " fl " ") > 0
+    }
+    function process_tag(tag,   role, name, flags, nf, hf, hr, hp) {
+        role = attr_val(tag, "role")
+        if (role == "sink") return
+        name = attr_val(tag, "name")
+        flags = attr_val(tag, "flags")
+        nf = norm_flags(flags)
+        hf = has_flag(nf, "FAST") || has_flag(nf, "AUDIO_OUTPUT_FLAG_FAST")
+        hr = has_flag(nf, "RAW") || has_flag(nf, "AUDIO_OUTPUT_FLAG_RAW")
+        hp = has_flag(nf, "PRIMARY") || has_flag(nf, "AUDIO_OUTPUT_FLAG_PRIMARY")
+        if (hf) any_fast = 1
+        if (hr) any_raw = 1
+        if (name == "low_latency_out") {
+            found_ll = 1; found_ll_exact = 1; ll_fast = hf; ll_flags = flags
+        } else if (!found_ll_exact && hp) {
+            found_ll = 1; ll_fast = hf; ll_flags = flags
+        }
+        if (name == "raw_out") {
+            found_raw = 1; raw_fast = hf; raw_raw = hr; raw_flags = flags
+        }
+    }
+    BEGIN { in_c = 0; in_t = 0; tag = ""; found_ll = 0; found_ll_exact = 0; found_raw = 0; any_fast = 0; any_raw = 0 }
+    {
+        line = $0
+        while (length(line) > 0) {
+            if (in_c) {
+                ce = index(line, "-->")
+                if (ce == 0) { line = ""; break }
+                line = substr(line, ce + 3)
+                in_c = 0
+                continue
+            }
+            cs = index(line, "<!--")
+            if (cs > 0) {
+                seg = substr(line, 1, cs - 1)
+                rest = substr(line, cs + 4)
+                ce = index(rest, "-->")
+                if (ce > 0) {
+                    line = seg substr(rest, ce + 3)
+                    continue
+                } else {
+                    line = seg
+                    in_c = 1
+                }
+            }
+            if (in_t) {
+                gt = index(line, ">")
+                if (gt > 0) {
+                    tag = tag " " substr(line, 1, gt - 1)
+                    process_tag(tag)
+                    tag = ""; in_t = 0
+                    line = substr(line, gt + 1)
+                    continue
+                } else {
+                    tag = tag " " line
+                    line = ""
+                    break
+                }
+            }
+            mp = index(line, "<mixPort")
+            if (mp == 0) { line = ""; break }
+            nxt = substr(line, mp + 8, 1)
+            line = substr(line, mp + 8)
+            if (nxt != "" && nxt !~ /[ \t\r\n]/) continue
+            in_t = 1; tag = ""
+        }
+    }
+    END {
+        msg = ""
+        if (found_ll && !ll_fast) {
+            msg = "low_latency_out 缺少 FAST (flags=\"" ll_flags "\")"
+        } else if (!found_ll && !any_fast) {
+            msg = "无含 FAST 的输出 mixPort"
+        }
+        if (found_raw && (!raw_fast || !raw_raw)) {
+            miss = (!raw_fast && !raw_raw) ? "FAST+RAW" : (!raw_fast ? "FAST" : "RAW")
+            if (msg != "") msg = msg "；"
+            msg = msg "raw_out 缺少 " miss " (flags=\"" raw_flags "\")"
+        } else if (!found_raw && !any_raw) {
+            if (msg != "") msg = msg "；"
+            msg = msg "缺少含 RAW 的输出 mixPort"
+        }
+        if (msg != "") print msg
+    }' "$1" 2>/dev/null
+}
+
 ACDB_BASE="${STOCK_ACDB##*/}"
 TUNING_FOUND=""
+ANY_PRIMARY_STRIP=0
 for TD in /data/adb/modules/*; do
     [ -d "$TD" ] || continue
     ID="${TD##*/}"
@@ -610,15 +732,23 @@ for TD in /data/adb/modules/*; do
         ui_print "! 警告：检测到其他修改 ${ACDB_BASE} 的模块：$TNAME（$ID），可能存在挂载覆盖冲突！"
     fi
     HAS_AAUDIO=0
-    HAS_PRIMARY_XML=0
+    HAS_PRIMARY_STRIP=0
     if find "$TD" -maxdepth 6 -type f -name 'libaaudio_internal*.so' 2>/dev/null | grep -q .; then
         HAS_AAUDIO=1
         ui_print "! 警告：检测到模块 $TNAME（$ID）替换了 libaaudio_internal*.so，可能解锁 MMAP_NOIRQ 并绕过外放杜比！"
     fi
-    if find "$TD" -maxdepth 6 -type f -name 'audio_module_config_primary.xml' 2>/dev/null | grep -q .; then
-        HAS_PRIMARY_XML=1
-        ui_print "! 警告：检测到模块 $TNAME（$ID）修改了 audio_module_config_primary.xml，可能剥离 FAST/RAW 快轨！"
-    fi
+    PX_LIST="$MODPATH/.px_list"
+    find "$TD" -maxdepth 6 -type f -name 'audio_module_config_primary.xml' 2>/dev/null > "$PX_LIST"
+    while IFS= read -r PXF; do
+        [ -n "$PXF" ] && [ -r "$PXF" ] || continue
+        STRIP_MSG=$(check_primary_xml_strip "$PXF")
+        if [ -n "$STRIP_MSG" ]; then
+            HAS_PRIMARY_STRIP=1
+            ANY_PRIMARY_STRIP=1
+            ui_print "! 警告：检测到模块 $TNAME（$ID）的 audio_module_config_primary.xml 已剥离快轨（$STRIP_MSG）！"
+        fi
+    done < "$PX_LIST"
+    rm -f "$PX_LIST"
     if find "$TD" -maxdepth 6 -type f \( -name 'dax-*.xml' -o -name 'dax_default*' \) 2>/dev/null | grep -q .; then
         if [ -z "$TUNING_FOUND" ]; then
             TUNING_FOUND="$TNAME（$ID）"
@@ -626,10 +756,21 @@ for TD in /data/adb/modules/*; do
             TUNING_FOUND="$TUNING_FOUND、$TNAME（$ID）"
         fi
     fi
-    if [ "$ID" = "hyperaudio" ] && [ "$HAS_AAUDIO" = "0" ] && [ "$HAS_PRIMARY_XML" = "0" ]; then
+    if [ "$ID" = "hyperaudio" ] && [ "$HAS_AAUDIO" = "0" ] && [ "$HAS_PRIMARY_STRIP" = "0" ]; then
         ui_print "! 提示：检测到 HyperAudio，请勿将外放游戏加入其「剥离 FAST」或「AAudio MMAP 解锁」名单。"
     fi
 done
+
+if [ "$ANY_PRIMARY_STRIP" = "0" ]; then
+    LIVE_PX="/odm/etc/audio/audio_module_config_primary.xml"
+    [ -r "$LIVE_PX" ] || LIVE_PX="/vendor/etc/audio/audio_module_config_primary.xml"
+    if [ -r "$LIVE_PX" ]; then
+        LIVE_STRIP=$(check_primary_xml_strip "$LIVE_PX")
+        if [ -n "$LIVE_STRIP" ]; then
+            ui_print "! 警告：当前生效的 $LIVE_PX 已剥离快轨（$LIVE_STRIP）！"
+        fi
+    fi
+fi
 
 if [ -n "$TUNING_FOUND" ]; then
     ui_print "- 调音来源：将实时镜像生效的杜比调音（检测到：$TUNING_FOUND）"

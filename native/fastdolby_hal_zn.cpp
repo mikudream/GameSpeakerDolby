@@ -8,6 +8,7 @@
 #include <cstring>
 #include <pthread.h>
 #include <sys/system_properties.h>
+#include <time.h>
 #include <unistd.h>
 
 #define LOG_TAG "SpeakerFastDolbyHAL"
@@ -143,6 +144,20 @@ void write_hal_state() {
     }
 }
 
+/* Lock-free shared-memory read so g_selector never stays stale if resetprop -n skips futex wake. */
+uint32_t sync_selector_from_prop() {
+    char val[PROP_VALUE_MAX] = {0};
+    __system_property_get(kRequestProp, val);
+    uint32_t next = selector_from_request(val);
+    uint32_t prev = g_selector.exchange(next, std::memory_order_acq_rel);
+    if (next != prev) {
+        refresh_config_props();
+        LOGI("selector updated: 0x%x -> 0x%x (prop='%s')", prev, next, val);
+        write_hal_state();
+    }
+    return next;
+}
+
 void record_hit() {
     uint64_t h = g_hits.fetch_add(1, std::memory_order_relaxed) + 1;
     if (h <= 16 || (h & 7u) == 0) {
@@ -235,7 +250,7 @@ int hook_acdb_ioctl(uint32_t cmd, const void *req, uint32_t req_sz,
     AcdbIoctlFn orig = g_orig_acdb_ioctl.load(std::memory_order_acquire);
     if (!orig) return -1;
 
-    uint32_t sel = g_selector.load(std::memory_order_acquire);
+    uint32_t sel = sync_selector_from_prop();
     if (!req || sel == 0) {
         return orig(cmd, req, req_sz, rsp, rsp_sz);
     }
@@ -414,11 +429,14 @@ void *watcher_thread(void * /*arg*/) {
             if (pi) {
                 __system_property_read_callback(pi, read_prop_cb, &last_serial);
             }
+            sync_selector_from_prop();
             continue;
         }
         uint32_t new_serial = 0;
-        __system_property_wait(pi, last_serial, &new_serial, nullptr);
+        struct timespec ts = {1, 0};
+        __system_property_wait(pi, last_serial, &new_serial, &ts);
         __system_property_read_callback(pi, read_prop_cb, &last_serial);
+        sync_selector_from_prop();
     }
     return nullptr;
 }

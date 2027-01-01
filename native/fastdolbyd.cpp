@@ -54,7 +54,7 @@
 
 namespace {
 
-constexpr const char *kVersionStr     = "1.3.0";
+constexpr const char *kVersionStr     = "1.3.1";
 constexpr const char *kCfgDir         = "/data/adb/GameSpeakerDolby";
 constexpr const char *kEnabledFile    = "/data/adb/GameSpeakerDolby/enabled";
 constexpr const char *kRtSchedFile    = "/data/adb/GameSpeakerDolby/rt_sched";
@@ -584,16 +584,23 @@ struct FlingerThreadInfo {
     bool is_fast = false;
     bool is_raw = false;
     bool is_mmap = false;
+    bool is_speaker = false;
+    bool is_non_speaker_sink = false;
+    bool is_telephony_tx = false;
+    bool is_incall_music = false;
     int active_tracks = 0;
 };
 
 struct FlingerState {
     std::string route = "unknown";
     bool idle = true;
+    bool telephony_active = false;
     bool ll_media = false;
+    bool ll_speaker = false;
     bool ll_ring_or_call = false;
     bool ll_non_media_active = false;
     bool ull_media = false;
+    bool ull_speaker = false;
     bool ull_ring_or_call = false;
     bool ull_non_media_active = false;
     std::set<int> active_media_pids;
@@ -622,6 +629,7 @@ FlingerState inspect_audio_flinger() {
         if (strstr(ln, "AUDIO_OUTPUT_FLAG_FAST")) cur_th.is_fast = true;
         if (strstr(ln, "AUDIO_OUTPUT_FLAG_RAW")) cur_th.is_raw = true;
         if (strstr(ln, "AUDIO_OUTPUT_FLAG_MMAP_NOIRQ")) cur_th.is_mmap = true;
+        if (strstr(ln, "AUDIO_OUTPUT_FLAG_INCALL_MUSIC")) cur_th.is_incall_music = true;
         if (cur_th.is_fast && cur_th.is_raw) {
             is_ull = true;
             is_ll = false;
@@ -650,12 +658,27 @@ FlingerState inspect_audio_flinger() {
 
     auto flush_thread = [&]() {
         if (!in_out) return;
+        if (active) {
+            if (cur_th.is_telephony_tx || cur_th.is_incall_music) {
+                fs.telephony_active = true;
+            } else if (cur_th.is_non_speaker_sink) {
+                saw_other = true;
+            } else if (cur_th.is_speaker) {
+                saw_speaker = true;
+            }
+        }
         if (is_ull) {
-            if (th_media) fs.ull_media = true;
+            if (th_media) {
+                fs.ull_media = true;
+                if (cur_th.is_speaker) fs.ull_speaker = true;
+            }
             if (th_ring_call) fs.ull_ring_or_call = true;
             if (th_non_media) fs.ull_non_media_active = true;
         } else if (is_ll) {
-            if (th_media) fs.ll_media = true;
+            if (th_media) {
+                fs.ll_media = true;
+                if (cur_th.is_speaker) fs.ll_speaker = true;
+            }
             if (th_ring_call) fs.ll_ring_or_call = true;
             if (th_non_media) fs.ll_non_media_active = true;
         }
@@ -715,14 +738,21 @@ FlingerState inspect_audio_flinger() {
             saw_any = true;
         } else if (strstr(line, "Standby: yes")) {
             cur_th.standby = true;
-        } else if (active && strstr(line, "Output devices:")) {
-            if (strstr(line, "AUDIO_DEVICE_OUT_SPEAKER") &&
-                !strstr(line, "HEADSET") && !strstr(line, "HEADPHONE") &&
-                !strstr(line, "BLUETOOTH") && !strstr(line, "USB")) {
-                saw_speaker = true;
-            } else {
-                saw_other = true;
-            }
+        } else if (strstr(line, "Output devices:")) {
+            bool tele_tx = (strstr(line, "AUDIO_DEVICE_OUT_TELEPHONY_TX") != nullptr);
+            bool non_spk = (strstr(line, "EARPIECE") != nullptr) ||
+                           (strstr(line, "HEADSET") != nullptr) ||
+                           (strstr(line, "HEADPHONE") != nullptr) ||
+                           (strstr(line, "BLUETOOTH") != nullptr) ||
+                           (strstr(line, "USB") != nullptr) ||
+                           (strstr(line, "HDMI") != nullptr) ||
+                           (strstr(line, "LINE") != nullptr) ||
+                           (strstr(line, "BLE_") != nullptr) ||
+                           (strstr(line, "HEARING_AID") != nullptr);
+            bool spk = (strstr(line, "AUDIO_DEVICE_OUT_SPEAKER") != nullptr) && !non_spk;
+            cur_th.is_telephony_tx = tele_tx;
+            cur_th.is_non_speaker_sink = non_spk;
+            cur_th.is_speaker = spk;
         } else if (strstr(line, "AudioStreamOut:")) {
             in_stream_out = true;
             parse_flags_line(line);
@@ -1320,6 +1350,8 @@ struct DaemonState {
     bool misound_saved = false;
     uint32_t misound_prev = 0;
     uint64_t sync_count = 0;
+    uint64_t last_hal_hits = 0;
+    bool last_idle = true;
     int64_t updated_at = 0;
     std::string last_prop_prefix;
     RtScheduler rt;
@@ -1586,6 +1618,7 @@ void reconcile_tick(DaemonState &st, bool force_resync) {
     st.dolby_active = is_dolby_implementer(force_resync);
     FlingerState fs;
     st.route = detect_route_policy_aware(&fs);
+    st.last_idle = fs.idle;
     st.acdb_ok = acdb_matches_module(force_resync);
     st.hal_pid = get_hal_pid();
     st.hal = read_hal_state();
@@ -1622,20 +1655,38 @@ void reconcile_tick(DaemonState &st, bool force_resync) {
         return;
     }
 
+    /* Keep request="dolby" whenever module + ACDB + system Dolby are active.
+     * HAL remap_gkv() only matches speaker PAL1/ULL graphs (0xA2000001), and
+     * 0x7f11/0x7f12 default to passthrough (enable=0), eliminating post-call and
+     * route-switch reopen races when hanging up or unplugging headphones. */
+    set_request_prop("dolby");
+
+    /* Any HAL remap hit change means a graph may have reopened (e.g. post-call):
+     * drop cached hashes so all 83 params, volume, MiSound, and enable are re-verified. */
+    if (st.hal.hits != st.last_hal_hits) {
+        st.last_hal_hits = st.hal.hits;
+        st.applied_hash_ll = 0;
+        st.applied_hash_ull = 0;
+        force_resync = true;
+    }
+
     if (st.route == "other") {
         restore_dolby_off(st);
-        set_request_prop("off");
         st.phase = "non_speaker";
         finalize();
         return;
     }
 
-    /* Request HAL to select MiDolbyFast (0x7f11/0x7f12) for speaker PAL1 queries. */
-    set_request_prop("dolby");
+    if (fs.telephony_active) {
+        restore_dolby_off(st);
+        st.phase = "non_media_bypass";
+        finalize();
+        return;
+    }
 
-    /* Only enable Dolby when an active media/game track is present and no ring/alarm/call is active. */
-    bool allow_ll = fs.ll_media && !fs.ll_ring_or_call;
-    bool allow_ull = g_dc.has_ull && fs.ull_media && !fs.ull_ring_or_call;
+    /* Only enable Dolby when an active speaker media/game track is present and no ring/alarm/call is active. */
+    bool allow_ll = fs.ll_media && fs.ll_speaker && !fs.ll_ring_or_call;
+    bool allow_ull = g_dc.has_ull && fs.ull_media && fs.ull_speaker && !fs.ull_ring_or_call;
     if (!allow_ll && !allow_ull) {
         if (st.applied_hash_ll != 0 || st.applied_hash_ull != 0) {
             restore_dolby_off(st);
@@ -1742,7 +1793,10 @@ int cmd_daemon() {
         }
         reconcile_tick(st, force);
         force = false;
-        for (int i = 0; i < 20 && !g_stop && !g_resync; i++) {
+        int wait_ticks = (!st.last_idle || st.phase == "non_speaker" || st.phase == "non_media_bypass")
+                             ? 10 /* 1.0s when active or during call/route transition */
+                             : 20; /* 2.0s when idle */
+        for (int i = 0; i < wait_ticks && !g_stop && !g_resync; i++) {
             usleep(100 * 1000);
         }
     }
@@ -1953,10 +2007,187 @@ ModulePropInfo parse_module_prop(const std::string &path) {
     return info;
 }
 
+struct PrimaryXmlCheck {
+    bool readable = false;
+    bool found_ll = false;
+    bool ll_has_fast = false;
+    std::string ll_flags;
+    bool found_raw = false;
+    bool raw_has_fast = false;
+    bool raw_has_raw = false;
+    std::string raw_flags;
+    std::string issue; /* empty iff FAST/RAW intact */
+};
+
+std::string trim_ascii(const std::string &s) {
+    size_t b = 0, e = s.size();
+    while (b < e && (s[b] == ' ' || s[b] == '\t' || s[b] == '\r' || s[b] == '\n')) b++;
+    while (e > b && (s[e - 1] == ' ' || s[e - 1] == '\t' || s[e - 1] == '\r' || s[e - 1] == '\n')) e--;
+    return s.substr(b, e - b);
+}
+
+std::string strip_xml_comments(const std::string &src) {
+    std::string out;
+    out.reserve(src.size());
+    size_t pos = 0;
+    while (pos < src.size()) {
+        size_t s = src.find("<!--", pos);
+        if (s == std::string::npos) {
+            out.append(src, pos, std::string::npos);
+            break;
+        }
+        out.append(src, pos, s - pos);
+        size_t e = src.find("-->", s + 4);
+        if (e == std::string::npos) break;
+        pos = e + 3;
+    }
+    return out;
+}
+
+std::string extract_xml_attr(const std::string &tag, const char *attr) {
+    size_t alen = strlen(attr);
+    size_t pos = 0;
+    while (pos < tag.size()) {
+        size_t found = tag.find(attr, pos);
+        if (found == std::string::npos) return {};
+        bool left_ok = (found == 0) || tag[found - 1] == ' ' || tag[found - 1] == '\t' ||
+                       tag[found - 1] == '\r' || tag[found - 1] == '\n';
+        pos = found + alen;
+        if (!left_ok) continue;
+        while (pos < tag.size() && (tag[pos] == ' ' || tag[pos] == '\t' || tag[pos] == '\r' || tag[pos] == '\n')) {
+            pos++;
+        }
+        if (pos >= tag.size() || tag[pos] != '=') continue;
+        pos++;
+        while (pos < tag.size() && (tag[pos] == ' ' || tag[pos] == '\t' || tag[pos] == '\r' || tag[pos] == '\n')) {
+            pos++;
+        }
+        if (pos >= tag.size() || (tag[pos] != '"' && tag[pos] != '\'')) continue;
+        char q = tag[pos++];
+        size_t end = tag.find(q, pos);
+        if (end == std::string::npos) return {};
+        return trim_ascii(tag.substr(pos, end - pos));
+    }
+    return {};
+}
+
+void parse_xml_flags_tokens(const std::string &flags, bool *has_fast, bool *has_raw, bool *has_primary) {
+    *has_fast = false;
+    *has_raw = false;
+    *has_primary = false;
+    size_t pos = 0;
+    while (pos < flags.size()) {
+        while (pos < flags.size() &&
+               (flags[pos] == ' ' || flags[pos] == '\t' || flags[pos] == '\r' ||
+                flags[pos] == '\n' || flags[pos] == '|' || flags[pos] == ',')) {
+            pos++;
+        }
+        size_t start = pos;
+        while (pos < flags.size() &&
+               flags[pos] != ' ' && flags[pos] != '\t' && flags[pos] != '\r' &&
+               flags[pos] != '\n' && flags[pos] != '|' && flags[pos] != ',') {
+            pos++;
+        }
+        if (pos > start) {
+            std::string tok = flags.substr(start, pos - start);
+            if (tok == "FAST" || tok == "AUDIO_OUTPUT_FLAG_FAST") *has_fast = true;
+            else if (tok == "RAW" || tok == "AUDIO_OUTPUT_FLAG_RAW") *has_raw = true;
+            else if (tok == "PRIMARY" || tok == "AUDIO_OUTPUT_FLAG_PRIMARY") *has_primary = true;
+        }
+    }
+}
+
+PrimaryXmlCheck inspect_primary_xml(const std::string &path) {
+    PrimaryXmlCheck res;
+    std::string raw = read_text_file(path.c_str());
+    if (raw.empty()) return res;
+    res.readable = true;
+
+    std::string xml = strip_xml_comments(raw);
+    bool found_ll_exact = false;
+    bool any_source_fast = false;
+    bool any_source_raw = false;
+
+    size_t pos = 0;
+    while (pos < xml.size()) {
+        size_t lt = xml.find("<mixPort", pos);
+        if (lt == std::string::npos) break;
+        size_t after = lt + 8;
+        if (after >= xml.size() ||
+            !(xml[after] == ' ' || xml[after] == '\t' || xml[after] == '\r' || xml[after] == '\n')) {
+            pos = after;
+            continue;
+        }
+        char quote = 0;
+        size_t gt = after;
+        while (gt < xml.size()) {
+            char ch = xml[gt];
+            if (quote) {
+                if (ch == quote) quote = 0;
+            } else if (ch == '"' || ch == '\'') {
+                quote = ch;
+            } else if (ch == '>') {
+                break;
+            }
+            gt++;
+        }
+        if (gt >= xml.size()) break;
+        std::string tag = xml.substr(after, gt - after);
+        pos = gt + 1;
+
+        std::string role = extract_xml_attr(tag, "role");
+        if (role == "sink") continue;
+
+        std::string name = extract_xml_attr(tag, "name");
+        std::string flags = extract_xml_attr(tag, "flags");
+        bool has_fast = false, has_raw = false, has_primary = false;
+        parse_xml_flags_tokens(flags, &has_fast, &has_raw, &has_primary);
+
+        if (has_fast) any_source_fast = true;
+        if (has_raw) any_source_raw = true;
+
+        if (name == "low_latency_out") {
+            res.found_ll = true;
+            found_ll_exact = true;
+            res.ll_has_fast = has_fast;
+            res.ll_flags = flags;
+        } else if (!found_ll_exact && has_primary) {
+            res.found_ll = true;
+            res.ll_has_fast = has_fast;
+            res.ll_flags = flags;
+        }
+        if (name == "raw_out") {
+            res.found_raw = true;
+            res.raw_has_fast = has_fast;
+            res.raw_has_raw = has_raw;
+            res.raw_flags = flags;
+        }
+    }
+
+    if (res.found_ll && !res.ll_has_fast) {
+        res.issue = "low_latency_out 缺少 FAST (flags=\"" + res.ll_flags + "\")";
+    } else if (!res.found_ll && !any_source_fast) {
+        res.issue = "无含 FAST 的输出 mixPort";
+    }
+
+    if (res.found_raw && (!res.raw_has_fast || !res.raw_has_raw)) {
+        std::string missing;
+        if (!res.raw_has_fast && !res.raw_has_raw) missing = "FAST+RAW";
+        else if (!res.raw_has_fast) missing = "FAST";
+        else missing = "RAW";
+        if (!res.issue.empty()) res.issue += "；";
+        res.issue += "raw_out 缺少 " + missing + " (flags=\"" + res.raw_flags + "\")";
+    } else if (!res.found_raw && !any_source_raw) {
+        if (!res.issue.empty()) res.issue += "；";
+        res.issue += "缺少含 RAW 的输出 mixPort";
+    }
+    return res;
+}
+
 struct PayloadFlags {
     bool has_dax = false;
     bool has_aaudio = false;
-    bool has_primary_xml = false;
+    std::vector<std::string> primary_xml_paths;
     bool has_acdb = false;
     bool has_zn_ref = false;
 };
@@ -1985,7 +2216,7 @@ void scan_module_tree(const std::string &dir, int depth, int max_depth,
                 pf.has_aaudio = true;
             }
             if (name == "audio_module_config_primary.xml") {
-                pf.has_primary_xml = true;
+                pf.primary_xml_paths.push_back(full);
             }
             if (!acdb_base.empty() && name == acdb_base) {
                 pf.has_acdb = true;
@@ -2091,10 +2322,15 @@ ModuleScanSummary scan_installed_modules(const std::string &acdb_base) {
         if (pf.has_aaudio) {
             sum.conflicts.push_back(disp_name + " (" + id + ") 替换 libaaudio_internal*.so（会解锁 MMAP_NOIRQ 绕过杜比）");
         }
-        if (pf.has_primary_xml) {
-            sum.conflicts.push_back(disp_name + " (" + id + ") 修改 audio_module_config_primary.xml（可能剥离 FAST/RAW）");
+        bool primary_stripped = false;
+        for (const auto &px_path : pf.primary_xml_paths) {
+            PrimaryXmlCheck px = inspect_primary_xml(px_path);
+            if (!px.issue.empty()) {
+                primary_stripped = true;
+                sum.conflicts.push_back(disp_name + " (" + id + ") 的 audio_module_config_primary.xml 已剥离快轨：" + px.issue);
+            }
         }
-        if (id == "hyperaudio" && !pf.has_aaudio && !pf.has_primary_xml) {
+        if (id == "hyperaudio" && !pf.has_aaudio && !primary_stripped) {
             sum.conflicts.push_back("检测到 HyperAudio (" + id + ")，请勿将外放游戏加入剥离 FAST 或 MMAP 解锁名单");
         }
     }
@@ -2169,11 +2405,31 @@ int cmd_diagnose(bool as_json, bool oneline) {
     int hal_pid = get_hal_pid();
     HalState hal = read_hal_state();
     bool hal_map_found = false;
+    bool zn_loader_found = false;
     if (hal_pid > 1) {
         char mpath[64];
         snprintf(mpath, sizeof(mpath), "/proc/%d/maps", hal_pid);
         std::string maps = read_text_file(mpath);
         hal_map_found = (maps.find("libfastdolby_hal_zn.so") != std::string::npos);
+        zn_loader_found = (maps.find("libzn_loader.so") != std::string::npos);
+    }
+
+    std::string live_xml_path = "/odm/etc/audio/audio_module_config_primary.xml";
+    if (!path_exists(live_xml_path)) {
+        live_xml_path = "/vendor/etc/audio/audio_module_config_primary.xml";
+    }
+    PrimaryXmlCheck live_px = inspect_primary_xml(live_xml_path);
+    if (live_px.readable && !live_px.issue.empty()) {
+        bool already_listed = false;
+        for (const auto &cf : mscan.conflicts) {
+            if (cf.find("audio_module_config_primary.xml") != std::string::npos) {
+                already_listed = true;
+                break;
+            }
+        }
+        if (!already_listed) {
+            mscan.conflicts.push_back("当前生效的 " + live_xml_path + " 已剥离快轨：" + live_px.issue);
+        }
     }
 
     bool acdb_ok = acdb_matches_module(true);
@@ -2267,7 +2523,12 @@ int cmd_diagnose(bool as_json, bool oneline) {
             c.detail = buf;
         } else {
             c.level = "err";
-            c.detail = "未挂载 (PID=" + std::to_string(hal_pid) + "，libfastdolby_hal_zn.so 不在进程映射中)";
+            if (!zn_loader_found) {
+                c.detail = "未挂载 (PID=" + std::to_string(hal_pid) +
+                           "，未检测到 libzn_loader.so，Zygisk Next 原生注入未生效，可能是临时 Root/越狱模式或需重启)";
+            } else {
+                c.detail = "未挂载 (PID=" + std::to_string(hal_pid) + "，libfastdolby_hal_zn.so 不在进程映射中)";
+            }
         }
         checks.push_back(std::move(c));
     }
@@ -2312,18 +2573,29 @@ int cmd_diagnose(bool as_json, bool oneline) {
     {
         DiagCheck c{"fast_path", "游戏快轨通路", "ok", ""};
         bool stripped = (fs.primary_seen && !fs.primary_has_fast);
-        if (stripped && fs.has_mmap_thread) {
+        bool xml_stripped = (live_px.readable && !live_px.issue.empty());
+        if (xml_stripped || stripped || fs.has_mmap_thread) {
             c.level = "warn";
-            c.detail = "PRIMARY 缺少 FAST 标记，且存在 MMAP_NOIRQ 线程（可能被其他模块绕过杜比）";
-        } else if (stripped) {
-            c.level = "warn";
-            c.detail = "PRIMARY 输出线程缺少 FAST 标记（可能被其他模块剥离 FAST）";
-        } else if (fs.has_mmap_thread) {
-            c.level = "warn";
-            c.detail = std::string("检测到 MMAP_NOIRQ 输出线程") +
+            std::string msg;
+            if (xml_stripped) msg = "XML 已剥离快轨：" + live_px.issue;
+            if (stripped) {
+                if (!msg.empty()) msg += "；";
+                msg += "PRIMARY 线程缺少 FAST 标记";
+            }
+            if (fs.has_mmap_thread) {
+                if (!msg.empty()) msg += "；";
+                msg += std::string("检测到 MMAP_NOIRQ 输出线程") +
                        (fs.mmap_active ? "（当前活跃，会绕过杜比）" : "（当前待机）");
+            }
+            c.detail = msg;
         } else {
             c.detail = "共 " + std::to_string(fs.threads.size()) + " 条输出线程，路由=" + fs.route;
+            if (live_px.readable) {
+                c.detail += "；XML 快轨完整 (LL=" +
+                            (live_px.found_ll ? live_px.ll_flags : std::string("?")) +
+                            ", RAW=" +
+                            (live_px.found_raw ? live_px.raw_flags : std::string("?")) + ")";
+            }
         }
         checks.push_back(std::move(c));
     }
@@ -2374,6 +2646,12 @@ int cmd_diagnose(bool as_json, bool oneline) {
               " | 内核：" + (uts.release[0] ? std::string(uts.release) : std::string("?")) + "\n";
     report += "配置：acdb=/" + g_dc.acdb_rel + " (" + std::to_string(g_dc.speaker_channels) +
               "ch, devpp=" + g_dc.ll_devpp + ", ull=" + (g_dc.has_ull ? "1" : "0") + ")\n";
+    if (live_px.readable) {
+        report += "快轨XML：" + live_xml_path +
+                  " | LL=" + (live_px.found_ll ? live_px.ll_flags : std::string("?")) +
+                  " | RAW=" + (live_px.found_raw ? live_px.raw_flags : std::string("?")) +
+                  (live_px.issue.empty() ? " (完整)\n" : (" (异常: " + live_px.issue + ")\n"));
+    }
     {
         char vbuf[128];
         if (vol_ok) {
